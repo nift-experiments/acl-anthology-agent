@@ -1,45 +1,33 @@
-# STATUS.md
-
-Resumable migration state. A new agent should be able to read `AGENTS.md`,
-`MIGRATION.md`, this file and `HANDOVER.md` and know exactly where the
-migration is without reconstructing history.
+# Migration status — ACL Anthology (round two)
 
 ## Phases
 
-Mark each: not started / in progress / blocked / done.
+| Phase | Status | Notes |
+| --- | --- | --- |
+| 1 Baseline frozen | done | Upstream `52af33d12cd14ff3fb543df3fd6ff2b00953ffce`; 300,278 HTML routes; historical 8 GiB Hugo baseline retained. |
+| 2 Parity contract + fixtures | done | `PARITY-CONTRACT.md`, route inventory, sampled page/metadata checks. |
+| 3 Initial Nift structure + compatibility proof | done | Nift v4.20.0; unchanged core. |
+| 4 Shared shells/templates | done | Faithful Bootstrap-compatible CSS compiled from upstream SCSS; agent compact site CSS. |
+| 5 Authored content | n/a | Rendered catalogue generated from authoritative upstream data. |
+| 6 Source compatibility | done | Authoritative `data/xml` + `data/json` read directly via `acl_anthology`; no Hugo output dependency. |
+| 7 Route/content/render/browser/behaviour parity | done | Full route coverage + sampled metadata/content/browser checks; known simplifications documented. |
+| 8 Incremental correctness | done | Authoritative XML/people edits, add/remove paper, template edit, restore; deterministic state. |
+| 9 Performance campaign | done | Parallel full sync/render, cached citation members, incremental search buckets, compact tracked metadata. |
+| 10 Final parity revalidation | done | Route count/static/alias/spot checks after optimisation. |
+| 11 Final benchmark campaign | done | Same-host 16 GiB `g6-standard-6` full + incremental measurements (see `CAMPAIGN.md`). |
+| 12 Clean-checkout verification | done | Fresh clones + clean build. |
+| 13 Handover / final report | done | README/PRODUCTION/CAMPAIGN/lab report updated. |
 
-| Phase | Status | Acceptance criteria | Required evidence | Commands | Commit |
-| --- | --- | --- | --- | --- | --- |
-| 1 Baseline frozen | | | | | |
-| 2 Parity contract + fixtures | | | | | |
-| 3 Initial Nift structure + compatibility proof | | | | | |
-| 4 Shared shells/templates | | | | | |
-| 5 Authored content | | | | | |
-| 6 Source compatibility | | | | | |
-| 7 Route/content/render/browser/behaviour parity | | | | | |
-| 8 Incremental correctness | | | | | |
-| 9 Performance campaign | | Profiles, general improvements or justified deferrals | | | |
-| 10 Final parity revalidation | | Complete parity contract after optimization | | | |
-| 11 Final benchmark campaign | | Optimized, parity-certified production pipeline | | | |
-| 12 Clean-checkout verification | | | | | |
-| 13 Handover / final report | | | | | |
+## Architecture
 
-GATE: compatibility proof must precede broad content translation. Do not mark
-phase 5 in progress until phases 1-4 acceptance criteria are met.
-GATE: complete parity precedes profiling/optimization; full parity revalidation
-after the campaign precedes final benchmarking.
+- `tools/acl_sync.py`: authoritative incremental data/citation/search sync. Full sync uses the pinned upstream conversion helpers once; incremental sync reparses only changed XML collections, updates SQLite state, rebuilds affected people/venue/event/SIG records, refreshes affected search buckets and citation members.
+- `tools/prepare.py`: re-executes under the upstream `.venv`, renders Nift content pages (parallel for full builds), preserves unchanged bytes, compacts tracked metadata (`title: ""`), emits generated static/search/citation compatibility assets and informational pages without Hugo output.
+- State: gitignored `.nift/acl-cache/` and `.nift/acl-state.sqlite`.
+- No Nift core modifications.
 
-## Architecture and campaign evidence
+## Known scope limits
 
-- Significant retained/introduced islands and reasons (parity, source model,
-  accessibility, shared state, maintenance and bundle/runtime cost):
-- Island/bundle preparation and mounting commands:
-- Profiles/hotspots and before/after measurements:
-- General improvements, tradeoffs and deliberately deferred bottlenecks:
-
-## Current
-
-- Checkpoint:
-- Commit SHA:
-- Known blockers:
-- Next checkpoint:
+- Simplified static catalogue widgets relative to full upstream Hugo interactive features; upstream dynamic services/PDFs remain external.
+- Full-dataset authoritative sync still loads the upstream Python library once (full preparation peak RSS is above the aspirational 1 GiB target); incremental preparation is far smaller.
+- Nift no-op scans 296,452 tracked entries and remains ~2 s on the 6-vCPU shared host; target <1 s not met without core changes.
+- Upstream Hugo on 16 GiB without swap was OOM-killed; constrained swap baseline used for comparison.

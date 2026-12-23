@@ -1,27 +1,12 @@
-# EXTERNAL-INPUTS.md
+# External inputs / cache boundaries
 
-A pinned Git SHA does not necessarily define the complete production input
-set. Inventory inputs that can move independently of Git or the toolchain.
-
-Only fill in rows that apply; this is a checklist, not bureaucracy.
-
-## Inventory
-
-For each relevant input record: source URL/system; version/revision; captured
-body/hash; capture date; deterministic (yes/no/unknown); can move independently
-of Git SHA (yes/no); credentials required; cache boundary; must be frozen for
-parity (yes/no).
-
-| Input | Source | Version/revision | Captured hash | Date | Deterministic | Moves w/o Git | Creds | Cache boundary | Freeze |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | | | |
-
-## Categories to consider
-
-- network-fetched inputs;
-- registry-derived inputs;
-- generated API/reference data;
-- environment-derived inputs;
-- tool-version-derived inputs;
-- search/index inputs;
-- other generated publication inputs.
+| Input | Source | Pinning / boundary | Notes |
+| --- | --- | --- | --- |
+| Metadata XML | `$UPSTREAM/data/xml/*.xml` | Git commit `52af33d…` | Authoritative; no network fetch. |
+| People / venues / SIGs JSON | `$UPSTREAM/data/json/*.json` | Git commit `52af33d…` | Authoritative; no network fetch. |
+| Static assets | `$UPSTREAM/hugo/static/**` | Git commit `52af33d…` | Copied directly; not from Hugo output. |
+| Informational markdown | `$UPSTREAM/hugo/content/**` | Git commit `52af33d…` | Rendered to static public pages by the pipeline. |
+| Stylesheet | `$UPSTREAM/hugo/assets/css/main.scss` | Git commit `52af33d…` | Compiled with Dart Sass (faithful); agent uses project CSS. |
+| Python toolchain | upstream `.venv` via `uv sync`; `bibutils` (`bib2xml`, `xml2end`) | host packages | Required for authoritative extraction and per-volume MODS/EndNote conversion. |
+| Nift | v4.20.0 release binary | Linux x86_64 release artifact | Core unchanged. |
+| Runtime-derived | date in consolidated citation headers | day of build | Semantic output unaffected except header date; citation cache members are deterministic gzip members. |

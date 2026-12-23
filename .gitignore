@@ -2,6 +2,8 @@
 .nift/tracked.json
 .nift/prepare-state.json
 .nift/public/
+.nift/acl-cache/
+.nift/acl-state.sqlite*
 content/
 public/*
 !public/assets/
