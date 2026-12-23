@@ -1,1 +1,10 @@
 .nift/.lock
+.nift/tracked.json
+.nift/prepare-state.json
+.nift/public/
+content/
+public/*
+!public/assets/
+data_manifest.json
+__pycache__/
+*.pyc
