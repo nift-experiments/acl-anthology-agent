@@ -67,7 +67,7 @@ G_PAPER_SUMMARY = {}
 G_PEOPLE_NAMES = {}
 G_DB_PATH = ""
 G_CACHE_ROOT = ""
-G_CONTENT_DIR = ""
+G_DATA_DIR = ""
 G_TEMPLATE_PAGE = TEMPLATE_PAGE
 G_TEMPLATE_PAPER = TEMPLATE_PAPER
 
@@ -82,6 +82,9 @@ def attr(v):
     return html.escape(str(v or ""), quote=True)
 
 
+_MKDIR_SEEN = set()
+
+
 def write_if_changed(path: Path, text: str) -> bool:
     data = text.encode("utf-8")
     try:
@@ -89,7 +92,10 @@ def write_if_changed(path: Path, text: str) -> bool:
             return False
     except OSError:
         pass
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent
+    if parent not in _MKDIR_SEEN:
+        parent.mkdir(parents=True, exist_ok=True)
+        _MKDIR_SEEN.add(parent)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     tmp.write_bytes(data)
     os.replace(tmp, path)
@@ -105,6 +111,12 @@ def fm_page(title, desc, canonical, head="", template=TEMPLATE_PAGE, body=""):
     fm.append(f"template: {json.dumps(template)}")
     fm.append("---")
     return "\n".join(fm) + "\n" + body
+
+
+def write_context(name, title, desc, canonical, head, body):
+    obj = {"t": title, "d": desc, "c": canonical, "h": head, "b": body}
+    return write_if_changed(Path(G_DATA_DIR) / f"{name}.json",
+                            json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
 
 def load_json(path):
@@ -367,42 +379,41 @@ def home_body(homepage, venues_map):
 </main>'''
 
 
-def page_paper_text(pid, p):
+def page_paper_context(pid, p):
     vol = G_VOLUMES.get(p.get("parent_volume_id", ""), {})
     url = p.get("url") or f"{SITE}/{pid}/"
     head = citation_meta(p, vol, G_PEOPLE_NAMES)
     body = paper_body(p, vol, G_PEOPLE_NAMES, full_id=pid)
-    return fm_page((p.get("title") or pid) + " - ACL Anthology",
-                   (p.get("title") or pid) + " — " + (p.get("author_string") or "") + ", " + str(p.get("year") or ""),
-                   url, head, TEMPLATE_PAPER, body)
+    return ((p.get("title") or pid) + " - ACL Anthology",
+            (p.get("title") or pid) + " — " + (p.get("author_string") or "") + ", " + str(p.get("year") or ""),
+            url, head, body)
 
 
 def render_paper_ids(tasks):
     """Worker: tasks is list of (pid, paper_dict)."""
-    content = Path(G_CONTENT_DIR)
     n = 0
     for pid, p in tasks:
-        if write_if_changed(content / pid / "index.html", page_paper_text(pid, p)):
+        title, desc, canonical, head, body = page_paper_context(pid, p)
+        if write_context(pid, title, desc, canonical, head, body):
             n += 1
     return n
 
 
 def render_collection_file(cid):
-    content = Path(G_CONTENT_DIR)
     path = Path(G_CACHE_ROOT) / "data/papers" / f"{cid}.json"
     if not path.exists():
         return 0
     coll = load_json(path)
     n = 0
     for pid, p in coll.items():
-        if write_if_changed(content / pid / "index.html", page_paper_text(pid, p)):
+        title, desc, canonical, head, body = page_paper_context(pid, p)
+        if write_context(pid, title, desc, canonical, head, body):
             n += 1
     return n
 
 
 def render_people_range(span):
     start, end = span
-    content = Path(G_CONTENT_DIR)
     conn = sqlite3.connect(G_DB_PATH)
     rows = conn.execute("SELECT pid,record FROM people WHERE rowid BETWEEN ? AND ?", (start, end)).fetchall()
     conn.close()
@@ -411,34 +422,57 @@ def render_people_range(span):
         person = json.loads(rec)
         person["id"] = pid
         body = person_body(person, G_PAPER_SUMMARY, G_PEOPLE_NAMES)
-        text = fm_page((person.get("full") or pid) + " - ACL Anthology",
-                       "Publications by " + (person.get("full") or pid) + " in the ACL Anthology",
-                       f"{SITE}/people/{pid}/", "", TEMPLATE_PAGE, body)
-        if write_if_changed(content / "people" / pid / "index.html", text):
+        title = (person.get("full") or pid) + " - ACL Anthology"
+        desc = "Publications by " + (person.get("full") or pid) + " in the ACL Anthology"
+        if write_context(f"people/{pid}", title, desc, f"{SITE}/people/{pid}/", "", body):
             n += 1
     return n
 
 
 def render_person_ids(pids):
-    content = Path(G_CONTENT_DIR)
     conn = sqlite3.connect(G_DB_PATH)
     qmarks = ",".join("?" * len(pids)) if pids else ""
     rows = conn.execute(f"SELECT pid,record FROM people WHERE pid IN ({qmarks})", list(pids)).fetchall() if pids else []
-    conn.close()
-    n = 0
+    people = []
+    all_papers = set()
+    all_coauthors = set()
     for pid, rec in rows:
         person = json.loads(rec)
         person["id"] = pid
-        body = person_body(person, G_PAPER_SUMMARY, G_PEOPLE_NAMES)
-        text = fm_page((person.get("full") or pid) + " - ACL Anthology",
-                       "Publications by " + (person.get("full") or pid) + " in the ACL Anthology",
-                       f"{SITE}/people/{pid}/", "", TEMPLATE_PAGE, body)
-        if write_if_changed(content / "people" / pid / "index.html", text):
+        people.append((pid, person))
+        all_papers.update(person.get("papers") or [])
+        for item in (person.get("coauthors") or []):
+            if item:
+                all_coauthors.add(item[0])
+    papers_map = {}
+    if all_papers:
+        vals = list(all_papers)
+        for i in range(0, len(vals), 500):
+            chunk = vals[i:i+500]
+            qm = ",".join("?" * len(chunk))
+            for pid, title, year, booktitle in conn.execute(
+                f"SELECT pid,title,year,booktitle FROM papers WHERE pid IN ({qm})", chunk):
+                papers_map[pid] = (title, year, booktitle)
+    people_map = {}
+    if all_coauthors:
+        vals = list(all_coauthors)
+        for i in range(0, len(vals), 500):
+            chunk = vals[i:i+500]
+            qm = ",".join("?" * len(chunk))
+            for pid, full in conn.execute(f"SELECT pid,full FROM people WHERE pid IN ({qm})", chunk):
+                people_map[pid] = full
+    conn.close()
+    n = 0
+    for pid, person in people:
+        body = person_body(person, papers_map, people_map)
+        title = (person.get("full") or pid) + " - ACL Anthology"
+        desc = "Publications by " + (person.get("full") or pid) + " in the ACL Anthology"
+        if write_context(f"people/{pid}", title, desc, f"{SITE}/people/{pid}/", "", body):
             n += 1
     return n
 
 
-def write_person_aliases(people_records, content_dir, public_dir):
+def write_person_aliases(people_records, public_dir):
     for pid, person in people_records:
         aliases = person.get("aliases", []) or []
         for alias in aliases:
@@ -446,7 +480,10 @@ def write_person_aliases(people_records, content_dir, public_dir):
                 continue
             target = f"/people/{pid}/"
             text = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Redirecting to {esc(person.get("full") or pid)}</title><link rel="canonical" href="{SITE}{target}"><meta http-equiv="refresh" content="0; url={target}"><script>location.replace("{target}");</script></head><body><p>Moved to <a href="{target}">{target}</a>.</p></body></html>\n'
-            write_if_changed(Path(public_dir) / "people" / alias / "index.html", text)
+            write_if_changed(Path(public_dir) / "people" / f"{alias}.html", text)
+            old = Path(public_dir) / "people" / alias / "index.html"
+            if old.exists():
+                old.unlink()
 
 
 def write_all_aliases(db_path, public_dir):
@@ -459,7 +496,7 @@ def write_all_aliases(db_path, public_dir):
                 continue
             target = f"/people/{pid}/"
             text = f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Redirecting to {esc(person.get("full") or pid)}</title><link rel="canonical" href="{SITE}{target}"><meta http-equiv="refresh" content="0; url={target}"><script>location.replace("{target}");</script></head><body><p>Moved to <a href="{target}">{target}</a>.</p></body></html>\n'
-            if write_if_changed(Path(public_dir) / "people" / alias / "index.html", text):
+            if write_if_changed(Path(public_dir) / "people" / f"{alias}.html", text):
                 n += 1
     conn.close()
     return n
@@ -484,7 +521,7 @@ def link_static(src: Path, dst: Path):
     return True
 
 
-def sync_static(upstream: Path, cache_root: Path, public: Path, faithful: bool):
+def sync_static(upstream: Path, cache_root: Path, public: Path, faithful: bool, citation_volumes=None):
     n = 0
     # 1. Upstream static assets directly from the pinned repository (not Hugo output)
     src_static = upstream / "hugo/static"
@@ -500,9 +537,16 @@ def sync_static(upstream: Path, cache_root: Path, public: Path, faithful: bool):
                 n += int(link_static(f, public / f.name))
         vd = de / "volumes"
         if vd.is_dir():
-            for f in vd.iterdir():
-                if f.is_file() and not f.is_symlink():
-                    n += int(link_static(f, public / "volumes" / f.name))
+            if citation_volumes is None:
+                for f in vd.iterdir():
+                    if f.is_file() and not f.is_symlink():
+                        n += int(link_static(f, public / "volumes" / f.name))
+            else:
+                for vid in citation_volumes:
+                    for ext in (".bib", ".xml", ".enw"):
+                        f = vd / f"{vid}{ext}"
+                        if f.is_file() and not f.is_symlink():
+                            n += int(link_static(f, public / "volumes" / f.name))
     # 3. Search indexes generated by our pipeline
     for sub in ("people/index", "people/orcid"):
         sp = cache_root / "static" / sub
@@ -625,8 +669,93 @@ def parse_frontmatter(text):
     return title, body, url
 
 
-def render_aux_pages(upstream: Path, cache_root: Path, public: Path, db_path: str, faithful: bool, alias_pids=None):
+def static_shell(title, desc, canonical, body, faithful):
+    if faithful:
+        return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+<title>{esc(title)}</title>
+<meta name="description" content="{attr(desc)}">
+<link rel="canonical" href="{attr(canonical)}">
+<link rel="icon" href="/aclicon.ico" sizes="any">
+<link rel="stylesheet" href="https://use.fontawesome.com/releases/v5.11.0/css/all.css" media="print" onload="this.media='all'">
+<link rel="stylesheet" href="/css/acl.css">
+<link rel="stylesheet" href="/css/academicons.min.css">
+<link rel="stylesheet" href="/assets/acl-extra.css">
+</head>
+<body>
+<a class="visually-hidden-focusable p-2 bg-light" href="#main">Skip to content</a>
+<nav class="navbar navbar-expand-md navbar-light bg-light bg-gradient border-bottom shadow-sm py-0 mb-3 mb-md-4 mb-xl-5">
+<div id="navbar-container" class="container-xl col-xl-11 mx-auto">
+<a class="navbar-brand" href="/"><img src="/images/acl-logo.svg" width="56" alt="ACL Logo"><span class="d-inline ps-2">ACL Anthology</span></a>
+<div class="navbar-collapse d-flex flex-wrap align-items-center py-2">
+<ul class="navbar-nav flex-grow-1 pe-md-2">
+<li class="nav-item"><a class="nav-link" href="/info/credits/">About</a></li>
+<li class="nav-item"><a class="nav-link" href="/people/">Author directory</a></li>
+<li class="nav-item"><a class="nav-link" href="/volumes/">Volumes</a></li>
+<li class="nav-item"><a class="nav-link" href="/venues/">Venues</a></li>
+<li class="nav-item"><a class="nav-link" href="/events/">Events</a></li>
+<li class="nav-item"><a class="nav-link" href="/faq/">FAQ</a></li>
+<li class="nav-item"><a class="nav-link" href="https://github.com/acl-org/acl-anthology/">GitHub</a></li>
+</ul>
+<form class="d-flex" action="/search/" method="get" role="search"><input class="form-control me-2" name="q" type="search" placeholder="Search..." aria-label="Search papers, authors, or venues"></form>
+</div>
+</div>
+</nav>
+<div id="main" tabindex="-1">{body}</div>
+<footer class="border-top mt-5 py-4 text-muted"><div class="container-xl">
+<p class="mb-1">ACL Anthology · static catalogue generated with Nift v4.20.0 from pinned upstream metadata.</p>
+<p class="mb-1">Source data: <a href="https://github.com/acl-org/acl-anthology/">acl-org/acl-anthology</a> (Apache-2.0). Papers retain their publication licences; PDFs and attachments remain hosted upstream at <a href="https://aclanthology.org/">aclanthology.org</a>.</p>
+<p class="mb-0"><a href="/info/development/">Development</a> · <a href="/search/">Search</a> · <a href="/people/">People</a> · <a href="/faq/">FAQ</a></p>
+</div></footer>
+</body>
+</html>
+"""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<meta name="description" content="{attr(desc)}">
+<link rel="canonical" href="{attr(canonical)}">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b1f33'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='19' fill='%23f5ecd8'%3EACL%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="mast"><div class="wrap">
+<a class="brand" href="/" aria-label="ACL Anthology home"><span class="mark" aria-hidden="true">ACL</span><span><b>ACL Anthology</b><small>static catalogue</small></span></a>
+<nav aria-label="Primary"><a href="/people/">People</a><a href="/volumes/">Volumes</a><a href="/venues/">Venues</a><a href="/events/">Events</a><a href="/info/credits/">About</a><a href="https://github.com/acl-org/acl-anthology/">GitHub</a></nav>
+<form class="search" action="/search/" method="get" role="search"><input name="q" type="search" placeholder="Search Anthology…" aria-label="Search papers, authors, or venues"><button type="submit">Search</button></form>
+</div></header>
+<main id="main">{body}</main>
+<footer class="foot"><div class="wrap">
+<p><b>ACL Anthology</b> · static catalogue generated with Nift v4.20.0 from pinned upstream metadata. Source: <a href="https://github.com/acl-org/acl-anthology/">acl-org/acl-anthology</a> (Apache-2.0).</p>
+<p>Papers retain their publication licences; PDFs and attachments remain hosted upstream at <a href="https://aclanthology.org/">aclanthology.org</a>.</p>
+</div></footer>
+</body>
+</html>
+"""
+
+
+def render_aux_pages(upstream: Path, cache_root: Path, public: Path, db_path: str, faithful: bool, alias_pids=None, pages=True):
     n = 0
+    if not pages:
+        if alias_pids is None:
+            return write_all_aliases(db_path, public)
+        elif alias_pids:
+            conn = sqlite3.connect(db_path)
+            rows = []
+            for pid in alias_pids:
+                r = conn.execute("SELECT pid,record FROM people WHERE pid=?", (pid,)).fetchone()
+                if r:
+                    rows.append((r[0], json.loads(r[1])))
+            conn.close()
+            write_person_aliases(rows, public)
+        return n
     data = cache_root / "data"
     # content markdown routes from upstream hugo content
     content_dir = upstream / "hugo/content"
@@ -646,19 +775,19 @@ def render_aux_pages(upstream: Path, cache_root: Path, public: Path, db_path: st
             if fm_url:
                 rel_out = fm_url.lstrip("/")
                 route_url = "/" + rel_out
-                page = fm_page(title + " - ACL Anthology", title, SITE + route_url, "", TEMPLATE_PAGE, html_body)
+                page = static_shell(title + " - ACL Anthology", title, SITE + route_url, html_body, faithful)
                 if write_if_changed(public / rel_out, page):
                     n += 1
             else:
                 route_url = "/" + str(route).replace("\\", "/") + ("/" if str(route) not in ("", ".") else "")
-                page = fm_page(title + " - ACL Anthology", title, SITE + route_url, "", TEMPLATE_PAGE, html_body)
+                page = static_shell(title + " - ACL Anthology", title, SITE + route_url, html_body, faithful)
                 if write_if_changed(public / route / "index.html", page):
                     n += 1
     # section index pages generated from data
     def section_page(route, title, desc, body_html):
         nonlocal n
-        page = fm_page(title + " - ACL Anthology", desc, SITE + route, "", TEMPLATE_PAGE,
-                       f'<main class="container-xl py-4"><h1>{esc(title)}</h1>{body_html}</main>')
+        page = static_shell(title + " - ACL Anthology", desc, SITE + route,
+                            f'<main class="container-xl py-4"><h1>{esc(title)}</h1>{body_html}</main>', faithful)
         if write_if_changed(public / route.strip("/") / "index.html", page):
             n += 1
 
@@ -700,9 +829,8 @@ def render_aux_pages(upstream: Path, cache_root: Path, public: Path, db_path: st
             section_page(route, title, desc, f'<p><a href="/">ACL Anthology</a></p>')
     # 404
     if not (public / "404.html").exists():
-        p404 = fm_page("Page not found - ACL Anthology", "Page not found", SITE + "/",
-                       "", TEMPLATE_PAGE,
-                       '<main class="container-xl py-4"><h1>Page not found</h1><p><a href="/">Return to the ACL Anthology</a></p></main>')
+        p404 = static_shell("Page not found - ACL Anthology", "Page not found", SITE + "/",
+                            '<main class="container-xl py-4"><h1>Page not found</h1><p><a href="/">Return to the ACL Anthology</a></p></main>', faithful)
         if write_if_changed(public / "404.html", p404):
             n += 1
     # alias redirects
@@ -716,7 +844,7 @@ def render_aux_pages(upstream: Path, cache_root: Path, public: Path, db_path: st
             if r:
                 rows.append((r[0], json.loads(r[1])))
         conn.close()
-        write_person_aliases(rows, ROOT / "content", public)
+        write_person_aliases(rows, public)
     return n
 
 
@@ -729,18 +857,23 @@ def rebuild_tracked(db_path: str):
     events = [r[0] for r in conn.execute("SELECT eid FROM events ORDER BY eid")]
     sigs = [(r[0], json.loads(r[1]).get("slug", r[0])) for r in conn.execute("SELECT sid,record FROM sigs")]
     conn.close()
-    tracked = [{"name": "/", "title": "", "template": TEMPLATE_PAGE}]
-    tracked.extend({"name": pid + "/", "title": "", "template": TEMPLATE_PAPER} for pid in papers)
-    tracked.extend({"name": f"people/{pid}/", "title": "", "template": TEMPLATE_PAGE} for pid in people)
-    tracked.extend({"name": f"volumes/{vid}/", "title": "", "template": TEMPLATE_PAGE} for vid in volumes)
+    entries = [("index", TEMPLATE_PAGE)]
+    entries.extend((pid, TEMPLATE_PAPER) for pid in papers)
+    entries.extend((f"people/{pid}", TEMPLATE_PAGE) for pid in people)
+    entries.extend((f"volumes/{vid}", TEMPLATE_PAGE) for vid in volumes)
     for key, slug in sorted(venues, key=lambda x: (x[1], x[0])):
-        tracked.append({"name": f"venues/{slug}/", "title": "", "template": TEMPLATE_PAGE})
-    tracked.extend({"name": f"events/{eid}/", "title": "", "template": TEMPLATE_PAGE} for eid in events)
+        entries.append((f"venues/{slug}", TEMPLATE_PAGE))
+    entries.extend((f"events/{eid}", TEMPLATE_PAGE) for eid in events)
     for key, slug in sorted(sigs, key=lambda x: (x[1], x[0])):
-        tracked.append({"name": f"sigs/{slug}/", "title": "", "template": TEMPLATE_PAGE})
+        entries.append((f"sigs/{slug}", TEMPLATE_PAGE))
+    lines = ['{"tracked":[\n']
+    for i, (name, tpl) in enumerate(entries):
+        line = json.dumps({"name": name, "title": "", "template": tpl}, ensure_ascii=False, separators=(",", ":"))
+        lines.append(line + (",\n" if i < len(entries) - 1 else "\n"))
+    lines.append("]}\n")
     path = ROOT / ".nift/tracked.json"
-    write_if_changed(path, json.dumps({"tracked": tracked}, ensure_ascii=False, separators=(",", ":")) + "\n")
-    return len(tracked)
+    write_if_changed(path, "".join(lines))
+    return len(entries)
 
 
 def load_compact_maps(db_path: str):
@@ -754,27 +887,34 @@ def load_compact_maps(db_path: str):
 
 
 def set_globals(volumes, paper_summary, people_names, db_path, cache_root):
-    global G_VOLUMES, G_PAPER_SUMMARY, G_PEOPLE_NAMES, G_DB_PATH, G_CACHE_ROOT, G_CONTENT_DIR
+    global G_VOLUMES, G_PAPER_SUMMARY, G_PEOPLE_NAMES, G_DB_PATH, G_CACHE_ROOT, G_DATA_DIR
     G_VOLUMES = volumes
     G_PAPER_SUMMARY = paper_summary
     G_PEOPLE_NAMES = people_names
     G_DB_PATH = db_path
     G_CACHE_ROOT = str(cache_root)
-    G_CONTENT_DIR = str(ROOT / "content")
+    G_DATA_DIR = str(ROOT / "generated/data")
 
 
 def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
                  sync_result, faithful: bool, timings, workers=None):
+    global G_PEOPLE_NAMES
     mode = sync_result.get("mode", "full")
     changes = sync_result.get("changes", {})
     if mode == "noop":
         return {"tracked": 0, "static": 0, "aux": 0, "papers": 0}
-    content = ROOT / "content"
+    generated = ROOT / "generated/data"
+    generated.mkdir(parents=True, exist_ok=True)
+    for _sub in ("people", "volumes", "venues", "events", "sigs"):
+        (generated / _sub).mkdir(parents=True, exist_ok=True)
     data = cache_root / "data"
     volumes = load_json(data / "volumes.json")
     for vid, v in volumes.items():
         v["full_id"] = vid
-    paper_summary, people_names = load_compact_maps(db_path)
+    if mode == "full":
+        paper_summary, people_names = load_compact_maps(db_path)
+    else:
+        paper_summary, people_names = {}, {}
     set_globals(volumes, paper_summary, people_names, db_path, cache_root)
 
     if workers is None:
@@ -808,34 +948,28 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
         t = time.time()
         for vid, vol in volumes.items():
             body = volume_body(vid, vol, paper_summary, people_names, {}, {})
-            write_if_changed(content / "volumes" / vid / "index.html",
-                             fm_page((vol.get("title") or vid) + " - ACL Anthology",
-                                     "Volume " + vid + " — ACL Anthology", f"{SITE}/volumes/{vid}/",
-                                     "", TEMPLATE_PAGE, body))
+            write_context(f"volumes/{vid}", (vol.get("title") or vid) + " - ACL Anthology",
+                          "Volume " + vid + " — ACL Anthology", f"{SITE}/volumes/{vid}/", "", body)
         venues = load_json(data / "venues.json")
         events = load_json(data / "events.json")
         sigs = load_json(data / "sigs.json")
         for slug, venue in venues.items():
             body = venue_body(venue.get("slug", slug), venue, volumes)
-            write_if_changed(content / "venues" / venue.get("slug", slug) / "index.html",
-                             fm_page((venue.get("name") or slug) + " - ACL Anthology",
-                                     "Venue " + (venue.get("name") or slug),
-                                     f"{SITE}/venues/{venue.get('slug', slug)}/", "", TEMPLATE_PAGE, body))
+            write_context(f"venues/{venue.get('slug', slug)}", (venue.get("name") or slug) + " - ACL Anthology",
+                          "Venue " + (venue.get("name") or slug),
+                          f"{SITE}/venues/{venue.get('slug', slug)}/", "", body)
         for eid, event in events.items():
             body = event_body(eid, event, volumes, venues)
-            write_if_changed(content / "events" / eid / "index.html",
-                             fm_page((event.get("title") or eid) + " - ACL Anthology",
-                                     "Event " + eid, f"{SITE}/events/{eid}/", "", TEMPLATE_PAGE, body))
+            write_context(f"events/{eid}", (event.get("title") or eid) + " - ACL Anthology",
+                          "Event " + eid, f"{SITE}/events/{eid}/", "", body)
         for slug, sig in sigs.items():
             body = sig_body(sig.get("slug", slug), sig, volumes)
-            write_if_changed(content / "sigs" / sig.get("slug", slug) / "index.html",
-                             fm_page((sig.get("name") or slug) + " - ACL Anthology",
-                                     "SIG " + (sig.get("name") or slug),
-                                     f"{SITE}/sigs/{sig.get('slug', slug)}/", "", TEMPLATE_PAGE, body))
+            write_context(f"sigs/{sig.get('slug', slug)}", (sig.get("name") or slug) + " - ACL Anthology",
+                          "SIG " + (sig.get("name") or slug),
+                          f"{SITE}/sigs/{sig.get('slug', slug)}/", "", body)
         homepage = load_json(data / "homepage.json")
-        write_if_changed(content / "index.html",
-                         fm_page("ACL Anthology", "ACL Anthology: computational linguistics research papers",
-                                 SITE + "/", "", TEMPLATE_PAGE, home_body(homepage, venues)))
+        write_context("index", "ACL Anthology", "ACL Anthology: computational linguistics research papers",
+                      SITE + "/", "", home_body(homepage, venues))
         acl_sync.log_timing(timings, "render_other_s", t)
         t = time.time()
         n_tracked = rebuild_tracked(db_path)
@@ -850,7 +984,11 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
     import concurrent.futures as cf
     changed_papers = set(changes.get("papers", []))
     removed_papers = set(changes.get("removed_papers", []))
-    changed_people = set(changes.get("people", []))
+    removed_people = set(changes.get("removed_people", []))
+    changed_people = set(changes.get("people", [])) - removed_people
+    for pid in removed_people:
+        (generated / "people" / f"{pid}.json").unlink(missing_ok=True)
+        (public / "people" / f"{pid}.html").unlink(missing_ok=True)
     # person name changes can affect paper pages of that person
     if changed_people:
         conn = sqlite3.connect(db_path)
@@ -874,20 +1012,39 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
         by_coll = collections.defaultdict(list)
         for pid, cid in coll_map.items():
             by_coll[cid].append(pid)
+    all_tasks = []
     for cid, pids in by_coll.items():
         cp = data / "papers" / f"{cid}.json"
         if not cp.exists():
             continue
         coll = load_json(cp)
-        tasks = [(pid, coll[pid]) for pid in pids if pid in coll]
-        if len(tasks) > 32 and workers > 1:
+        all_tasks.extend((pid, coll[pid]) for pid in pids if pid in coll)
+    # small author-name map only for changed papers / people
+    author_ids = set(changed_people)
+    for _pid, _p in all_tasks:
+        for _a in (_p.get("author") or []):
+            if _a.get("id"):
+                author_ids.add(_a["id"])
+    if author_ids:
+        _conn = sqlite3.connect(db_path)
+        _vals = list(author_ids)
+        _names = {}
+        for _i in range(0, len(_vals), 500):
+            _chunk = _vals[_i:_i+500]
+            _qm = ",".join("?" * len(_chunk))
+            for _pid, _full in _conn.execute(f"SELECT pid,full FROM people WHERE pid IN ({_qm})", _chunk):
+                _names[_pid] = _full
+        _conn.close()
+        G_PEOPLE_NAMES = _names
+    if all_tasks:
+        if len(all_tasks) > 32 and workers > 1:
             with cf.ProcessPoolExecutor(max_workers=workers, mp_context=fork_pool()) as ex:
-                list(ex.map(render_paper_ids, [tasks[i:i+64] for i in range(0, len(tasks), 64)]))
+                list(ex.map(render_paper_ids, [all_tasks[i:i+64] for i in range(0, len(all_tasks), 64)]))
         else:
-            render_paper_ids(tasks)
+            render_paper_ids(all_tasks)
     for pid in removed_papers:
-        (content / pid / "index.html").unlink(missing_ok=True)
-        (public / pid / "index.html").unlink(missing_ok=True)
+        (generated / f"{pid}.json").unlink(missing_ok=True)
+        (public / f"{pid}.html").unlink(missing_ok=True)
     acl_sync.log_timing(timings, "render_papers_s", t)
     t = time.time()
     if changed_people:
@@ -906,14 +1063,24 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
     for vid in sorted(changed_volumes):
         vol = volumes.get(vid)
         if not vol:
-            (content / "volumes" / vid / "index.html").unlink(missing_ok=True)
-            (public / "volumes" / vid / "index.html").unlink(missing_ok=True)
+            (generated / "volumes" / f"{vid}.json").unlink(missing_ok=True)
+            (public / "volumes" / f"{vid}.html").unlink(missing_ok=True)
             continue
-        body = volume_body(vid, vol, paper_summary, people_names, events, venues)
-        write_if_changed(content / "volumes" / vid / "index.html",
-                         fm_page((vol.get("title") or vid) + " - ACL Anthology",
-                                 "Volume " + vid + " — ACL Anthology", f"{SITE}/volumes/{vid}/",
-                                 "", TEMPLATE_PAGE, body))
+        _conn = sqlite3.connect(db_path)
+        _vmap = {}
+        _pmap = {}
+        for _pid, _title, _year, _bt, _ashort in _conn.execute(
+            "SELECT pid,title,year,booktitle,authors_short FROM papers WHERE vid=?", (vid,)):
+            _vmap[_pid] = {"title": _title, "year": _year, "booktitle": _bt, "authors_short": _ashort or ""}
+        _eids = [e.get("id") for e in (vol.get("editor") or []) if e.get("id")]
+        if _eids:
+            _qm = ",".join("?" * len(_eids))
+            for _pid, _full in _conn.execute(f"SELECT pid,full FROM people WHERE pid IN ({_qm})", _eids):
+                _pmap[_pid] = _full
+        _conn.close()
+        body = volume_body(vid, vol, _vmap, _pmap, events, venues)
+        write_context(f"volumes/{vid}", (vol.get("title") or vid) + " - ACL Anthology",
+                      "Volume " + vid + " — ACL Anthology", f"{SITE}/volumes/{vid}/", "", body)
     # volumes changed can affect venue/event/sig listing pages
     affected_venues = set(changes.get("venues", []))
     affected_events = set(changes.get("events", []))
@@ -938,29 +1105,27 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
             continue
         actual_slug = venue.get("slug", key)
         body = venue_body(actual_slug, venue, volumes)
-        write_if_changed(content / "venues" / actual_slug / "index.html",
-                         fm_page((venue.get("name") or actual_slug) + " - ACL Anthology",
-                                 "Venue " + (venue.get("name") or actual_slug),
-                                 f"{SITE}/venues/{actual_slug}/", "", TEMPLATE_PAGE, body))
+        write_context(f"venues/{actual_slug}", (venue.get("name") or actual_slug) + " - ACL Anthology",
+                      "Venue " + (venue.get("name") or actual_slug),
+                      f"{SITE}/venues/{actual_slug}/", "", body)
     for eid in affected_events:
         event = events.get(eid)
         if not event:
-            (content / "events" / eid / "index.html").unlink(missing_ok=True)
+            (generated / "events" / f"{eid}.json").unlink(missing_ok=True)
+            (public / "events" / f"{eid}.html").unlink(missing_ok=True)
             continue
         body = event_body(eid, event, volumes, venues)
-        write_if_changed(content / "events" / eid / "index.html",
-                         fm_page((event.get("title") or eid) + " - ACL Anthology",
-                                 "Event " + eid, f"{SITE}/events/{eid}/", "", TEMPLATE_PAGE, body))
+        write_context(f"events/{eid}", (event.get("title") or eid) + " - ACL Anthology",
+                      "Event " + eid, f"{SITE}/events/{eid}/", "", body)
     for key in affected_sigs:
         sig = sigs.get(key)
         if not sig:
             continue
         actual_slug = sig.get("slug", key)
         body = sig_body(actual_slug, sig, volumes)
-        write_if_changed(content / "sigs" / actual_slug / "index.html",
-                         fm_page((sig.get("name") or key) + " - ACL Anthology",
-                                 "SIG " + (sig.get("name") or key),
-                                 f"{SITE}/sigs/{actual_slug}/", "", TEMPLATE_PAGE, body))
+        write_context(f"sigs/{actual_slug}", (sig.get("name") or key) + " - ACL Anthology",
+                      "SIG " + (sig.get("name") or key),
+                      f"{SITE}/sigs/{actual_slug}/", "", body)
     # homepage stats
     homepage = load_json(data / "homepage.json")
     conn = sqlite3.connect(db_path)
@@ -969,17 +1134,20 @@ def render_pages(upstream: Path, cache_root: Path, public: Path, db_path: str,
     conn.close()
     homepage["volume_count"] = len(volumes)
     homepage["venue_count"] = len(venues)
-    write_if_changed(content / "index.html",
-                     fm_page("ACL Anthology", "ACL Anthology: computational linguistics research papers",
-                             SITE + "/", "", TEMPLATE_PAGE, home_body(homepage, venues)))
+    write_context("index", "ACL Anthology", "ACL Anthology: computational linguistics research papers",
+                  SITE + "/", "", home_body(homepage, venues))
     acl_sync.log_timing(timings, "render_other_s", t)
     t = time.time()
-    structure_changed = bool(changes.get("structure_changed")) or bool(changes.get("added_papers")) or bool(changes.get("removed_papers"))
+    structure_changed = (bool(changes.get("structure_changed")) or bool(changes.get("added_papers"))
+                         or bool(changes.get("removed_papers")) or bool(changes.get("removed_people")))
     n_tracked = rebuild_tracked(db_path) if structure_changed else 0
     acl_sync.log_timing(timings, "tracked_s", t)
     t = time.time()
-    n_static = sync_static(upstream, cache_root, public, faithful)
-    n_aux = render_aux_pages(upstream, cache_root, public, db_path, faithful, alias_pids=changed_people)
+    n_static = sync_static(upstream, cache_root, public, faithful,
+                           citation_volumes=set(changes.get("citations", [])))
+    _aux_pages = structure_changed or bool(changes.get("volumes")) or bool(changes.get("venues")) or bool(changes.get("events")) or bool(changes.get("sigs"))
+    n_aux = render_aux_pages(upstream, cache_root, public, db_path, faithful,
+                             alias_pids=sorted(changed_people), pages=_aux_pages)
     acl_sync.log_timing(timings, "static_s", t)
     return {"tracked": n_tracked, "static": n_static, "aux": n_aux, "papers": len(paper_summary)}
 
@@ -995,6 +1163,8 @@ def main():
     ap.add_argument("--state-db", default=str(acl_sync.STATE_DB))
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--agent", action="store_true")
+    ap.add_argument("--citation-bundles", choices=("complete", "deferred"), default="complete",
+                    help="deferred skips consolidated citation bundle publication for development builds")
     a = ap.parse_args()
     # detect agent variant from templates/public assets
     faithful = not a.agent and not (ROOT / "public/assets/site.css").exists()
@@ -1007,7 +1177,8 @@ def main():
         sync_result = acl_sync.full_sync(Path(a.upstream), cache_root, Path(db_path), timings)
         sync_result["mode"] = "full"
     else:
-        sync_result = acl_sync.incremental_sync(Path(a.upstream), cache_root, Path(db_path), timings)
+        sync_result = acl_sync.incremental_sync(Path(a.upstream), cache_root, Path(db_path), timings,
+                                                citation_bundles=(a.citation_bundles == "complete"))
         if sync_result.get("mode") == "full":
             sync_result["mode"] = "full"
     acl_sync.log_timing(timings, "sync_s", t0)

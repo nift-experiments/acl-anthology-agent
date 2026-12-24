@@ -10,3 +10,5 @@ public/*
 data_manifest.json
 __pycache__/
 *.pyc
+generated/
+.nift/templates/

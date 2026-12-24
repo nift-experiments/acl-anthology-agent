@@ -7,6 +7,7 @@
     "default-template": "templates/template.html",
     "build-threads": -1,
     "incremental-mode": "modified",
-    "minify-exts": []
+    "minify-exts": [],
+    "optional-content": true
   }
 }

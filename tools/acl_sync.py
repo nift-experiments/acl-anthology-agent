@@ -172,13 +172,9 @@ CREATE TABLE IF NOT EXISTS papers(
   url TEXT, vid TEXT, venue TEXT, authors TEXT, editors TEXT, authors_short TEXT,
   ingest_date TEXT, is_frontmatter INTEGER DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_papers_collection ON papers(collection);
-CREATE INDEX IF NOT EXISTS idx_papers_vid ON papers(vid);
 CREATE TABLE IF NOT EXISTS paper_people(
   pid TEXT, paper_id TEXT, n INTEGER DEFAULT 1, PRIMARY KEY(pid, paper_id)
 );
-CREATE INDEX IF NOT EXISTS idx_pp_paper ON paper_people(paper_id);
-CREATE INDEX IF NOT EXISTS idx_pp_pid ON paper_people(pid);
 CREATE TABLE IF NOT EXISTS people(
   pid TEXT PRIMARY KEY, first TEXT, last TEXT, full TEXT, orcid TEXT, record TEXT
 );
@@ -186,7 +182,6 @@ CREATE TABLE IF NOT EXISTS volumes(
   vid TEXT PRIMARY KEY, collection TEXT, ord INTEGER, year TEXT, ingest_date TEXT,
   venue_ids TEXT, sig_ids TEXT, events TEXT, record TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_volumes_collection ON volumes(collection);
 CREATE TABLE IF NOT EXISTS venues(vid TEXT PRIMARY KEY, record TEXT);
 CREATE TABLE IF NOT EXISTS events(eid TEXT PRIMARY KEY, record TEXT);
 CREATE TABLE IF NOT EXISTS sigs(sid TEXT PRIMARY KEY, record TEXT);
@@ -195,13 +190,29 @@ CREATE TABLE IF NOT EXISTS explicit_colocated(vid TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS collection_events(collection TEXT PRIMARY KEY, event_id TEXT);
 """
 
+SQL_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_papers_collection ON papers(collection);
+CREATE INDEX IF NOT EXISTS idx_papers_vid ON papers(vid);
+CREATE INDEX IF NOT EXISTS idx_pp_paper ON paper_people(paper_id);
+CREATE INDEX IF NOT EXISTS idx_pp_pid ON paper_people(pid);
+CREATE INDEX IF NOT EXISTS idx_volumes_collection ON volumes(collection);
+"""
+
+
 
 def open_db(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = not db_path.exists()
     conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(SQL_SCHEMA)
+    if fresh:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SQL_SCHEMA)
+    else:
+        try:
+            conn.execute("SELECT 1 FROM sources LIMIT 1")
+        except sqlite3.OperationalError:
+            conn.executescript(SQL_SCHEMA)
     return conn
 
 
@@ -212,11 +223,45 @@ def compact_json(obj):
 def source_fingerprints(upstream: Path):
     out = {}
     data = upstream / "data"
-    for p in sorted((data / "xml").glob("*.xml")):
-        out[f"xml/{p.name}"] = file_fp(p)
-    for p in sorted((data / "json").glob("*.json")):
-        out[f"json/{p.name}"] = file_fp(p)
+    for sub, prefix, suffix in (("xml", "xml/", ".xml"), ("json", "json/", ".json")):
+        d = data / sub
+        with os.scandir(d) as it:
+            names = sorted(e.name for e in it if e.is_file() and e.name.endswith(suffix))
+        for name in names:
+            st = (d / name).stat()
+            out[prefix + name] = [st.st_mtime_ns, st.st_size]
     return out
+
+
+def build_resolver_cache(upstream: Path, cache_root: Path, people_source=None):
+    from acl_anthology.people.name import Name
+    if people_source is None:
+        people_source = json.loads((upstream / "data/json/people.json").read_text())
+    slug_to_verified = collections.defaultdict(set)
+    explicit_orcids = {}
+    explicit_ids = []
+    disable = []
+    for pid, entry in people_source.items():
+        explicit_ids.append(pid)
+        if entry.get("orcid"):
+            explicit_orcids[pid] = entry["orcid"]
+        if entry.get("disable_name_matching"):
+            disable.append(pid)
+        for nd in entry.get("names", []):
+            try:
+                slug = Name.from_dict(nd).slugify()
+            except Exception:
+                continue
+            if "/unverified" not in pid:
+                slug_to_verified[slug].add(pid)
+    data = {
+        "slug_to_verified": {k: sorted(v) for k, v in slug_to_verified.items()},
+        "explicit_orcids": explicit_orcids,
+        "explicit_ids": explicit_ids,
+        "disable": disable,
+    }
+    write_text_if_changed(cache_root / "resolver-cache.json", compact_json(data))
+    return data
 
 
 def paper_author_ids(p):
@@ -289,88 +334,69 @@ def build_state(anth, upstream: Path, cache_root: Path, db_path: Path, timings=N
             p.unlink()
     conn = open_db(db_path)
     data = cache_root / "data"
-    vol_map = {}
-    vol_ingest = {}
-    vol_events_full = {}
-    for cid, coll in anth.collections.items():
-        for idx, vol in enumerate(coll.volumes()):
-            vol_map[vol.full_id] = (cid, idx)
-            vol_ingest[vol.full_id] = vol.ingest_date.isoformat()
-            try:
-                vol_events_full[vol.full_id] = sorted(e.id for e in vol.get_events())
-            except Exception:
-                vol_events_full[vol.full_id] = list(rec_events := [])
-    sig_ids = sig_id_map_from_cache(cache_root)
-    sig_key_by_id = {v: k for k, v in sig_ids.items()}
-    # true paper-specific editor links (paper._editors; inherited volume editors are not paper namespecs)
-    linked_editors_map = {}
-    try:
-        for paper in anth.papers():
-            if getattr(paper, "_editors", ()):
-                vals = []
-                for ns in paper._editors:
-                    try:
-                        vals.append(anth.people._resolve_namespec(ns, allow_creation=True).id)
-                    except Exception:
-                        pass
-                if vals:
-                    linked_editors_map[paper.full_id] = vals
-    except Exception:
-        pass
-    # papers
-    for f in sorted((data / "papers").glob("*.json")):
-        cid = f.stem
-        coll = json.loads(f.read_text())
-        rows = []
-        for pid, p in coll.items():
-            title = p.get("title") or pid
-            year = p.get("year") or ""
-            booktitle = p.get("booktitle") or ""
-            url = p.get("url") or f"{SITE}/{pid}/"
-            vid = p.get("parent_volume_id") or ""
-            venue = compact_json(p.get("venue") or [])
-            aids = paper_author_ids(p)
-            eids = paper_editor_ids(p)
-            rows.append((pid, cid, title, year, booktitle, url, vid, venue,
-                         compact_json(aids), compact_json(eids), paper_authors_short(p),
-                         p.get("ingest_date")))
-            counts = collections.Counter(aids + linked_editors_map.get(pid, []))
-            conn.executemany(
-                "INSERT OR REPLACE INTO papers(pid,collection,title,year,booktitle,url,vid,venue,authors,editors,authors_short,ingest_date)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                rows[-1:],
-            )
+    part_dir = data / ".state-parts"
+    if not part_dir.exists():
+        raise RuntimeError("full export did not produce state parts")
+    order_path = data / "collection-order.json"
+    cids = json.loads(order_path.read_text()) if order_path.exists() else sorted(
+        p.stem for p in part_dir.glob("*.json"))
+    insert_paper_sql = (
+        "INSERT OR REPLACE INTO papers(pid,collection,title,year,booktitle,url,vid,venue,authors,editors,authors_short,ingest_date,is_frontmatter)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    )
+    insert_pp_sql = "INSERT INTO paper_people(pid,paper_id,n) VALUES(?,?,?) ON CONFLICT(pid,paper_id) DO UPDATE SET n=excluded.n"
+    insert_vol_sql = (
+        "INSERT OR REPLACE INTO volumes(vid,collection,ord,year,ingest_date,venue_ids,sig_ids,events,record)"
+        " VALUES(?,?,?,?,?,?,?,?,?)"
+    )
+    paper_rows = []
+    pp_rows = []
+    vol_rows = []
+    all_volumes = {}
+    t_parts = now()
+    for cid in cids:
+        part_path = part_dir / f"{cid}.json"
+        if not part_path.exists():
+            continue
+        part = json.loads(part_path.read_text())
+        for row in part.get("papers", []):
+            (pid, coll_id, title, year, booktitle, url, vid, venue, aids, eids,
+             authors_short, ingest_date, is_fm, linked_editors) = row
+            paper_rows.append((pid, coll_id, title, year, booktitle, url, vid,
+                               compact_json(venue), compact_json(aids), compact_json(eids),
+                               authors_short, ingest_date, 1 if is_fm else 0))
+            counts = collections.Counter(list(aids) + list(linked_editors or []))
             for who, n in counts.items():
                 if who:
-                    conn.execute(
-                        "INSERT INTO paper_people(pid,paper_id,n) VALUES(?,?,?) "
-                        "ON CONFLICT(pid,paper_id) DO UPDATE SET n=excluded.n",
-                        (who, pid, n),
-                    )
-    # volumes
-    volumes = json.loads((data / "volumes.json").read_text())
-    for vid, rec in volumes.items():
-        cid, idx = vol_map.get(vid, ("", 0))
-        venue_ids = compact_json(rec.get("venues") or [])
-        sids = [sig_ids[a] for a in (rec.get("sigs") or []) if a in sig_ids]
-        conn.execute(
-            "INSERT OR REPLACE INTO volumes(vid,collection,ord,year,ingest_date,venue_ids,sig_ids,events,record)"
-            " VALUES(?,?,?,?,?,?,?,?,?)",
-            (vid, cid, idx, rec.get("year") or "", vol_ingest.get(vid, "2018-01-01"),
-             venue_ids, compact_json(sids),
-             compact_json(vol_events_full.get(vid, rec.get("events") or [])),
-             compact_json(rec)),
-        )
-    # frontmatter flags from loaded anthology objects
-    fm = []
-    for paper in anth.papers():
-        if paper.is_frontmatter:
-            fm.append((paper.full_id,))
-            if len(fm) >= 5000:
-                conn.executemany("UPDATE papers SET is_frontmatter=1 WHERE pid=?", fm)
-                fm.clear()
-    if fm:
-        conn.executemany("UPDATE papers SET is_frontmatter=1 WHERE pid=?", fm)
+                    pp_rows.append((who, pid, n))
+        for row in part.get("volumes", []):
+            (vid, coll_id, ord_idx, year, ingest_date, venue_ids, sig_ids, events, rec) = row
+            vol_rows.append((vid, coll_id, ord_idx, year, ingest_date,
+                             compact_json(venue_ids), compact_json(sig_ids),
+                             compact_json(events), compact_json(rec)))
+            all_volumes[vid] = rec
+        if len(paper_rows) >= 4000:
+            conn.executemany(insert_paper_sql, paper_rows)
+            conn.executemany(insert_pp_sql, pp_rows)
+            conn.executemany(insert_vol_sql, vol_rows)
+            conn.commit()
+            paper_rows.clear(); pp_rows.clear(); vol_rows.clear()
+        part_path.unlink()
+    if paper_rows or vol_rows:
+        if paper_rows:
+            conn.executemany(insert_paper_sql, paper_rows)
+            conn.executemany(insert_pp_sql, pp_rows)
+        if vol_rows:
+            conn.executemany(insert_vol_sql, vol_rows)
+        conn.commit()
+    try:
+        part_dir.rmdir()
+        order_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    write_text_if_changed(data / "volumes.json", compact_json(all_volumes))
+    log_timing(timings, "state_parts_s", t_parts)
+    t_people = now()
     # people streamed directly from cache/data/people.json
     conn.commit()
     batch = []
@@ -388,6 +414,8 @@ def build_state(anth, upstream: Path, cache_root: Path, db_path: Path, timings=N
             "INSERT OR REPLACE INTO people(pid,first,last,full,orcid,record) VALUES(?,?,?,?,?,?)",
             batch,
         )
+    log_timing(timings, "state_people_s", t_people)
+    t_rest = now()
     # venues / events / sigs
     for table, fname in (("venues", "venues.json"), ("events", "events.json"), ("sigs", "sigs.json")):
         d = json.loads((data / fname).read_text())
@@ -426,10 +454,11 @@ def build_state(anth, upstream: Path, cache_root: Path, db_path: Path, timings=N
         [(k, v[0], v[1]) for k, v in fps.items()],
     )
     conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema','1')")
+    conn.executescript(SQL_INDEXES)
     conn.commit()
     conn.close()
+    log_timing(timings, "state_rest_s", t_rest)
     log_timing(timings, "state_s", t0)
-
 
 def batch_convert_volumes(cache_root: Path, volume_ids=None, max_workers=None):
     bib2xml = shutil.which("bib2xml")
@@ -445,22 +474,84 @@ def batch_convert_volumes(cache_root: Path, volume_ids=None, max_workers=None):
         files = sorted(vd.glob("*.bib"))
     else:
         files = [vd / f"{v}.bib" for v in sorted(volume_ids) if (vd / f"{v}.bib").exists()]
-
-    def convert_one(bib_path: Path):
-        mods_path = bib_path.with_suffix(".xml")
-        endf_path = bib_path.with_suffix(".enw")
-        with open(bib_path, "rb") as bib, open(mods_path, "wb") as mods:
-            subprocess.run([bib2xml, "-nt"], stdin=bib, stdout=mods, stderr=subprocess.PIPE, check=True)
-        with open(mods_path, "rb") as mods, open(endf_path, "wb") as endf:
-            subprocess.run([xml2end], stdin=mods, stdout=endf, stderr=subprocess.PIPE, check=True)
-
-    workers = max_workers or min(6, os.cpu_count() or 1)
-    if len(files) <= 8 or workers <= 1:
-        for f in files:
-            convert_one(f)
+    if not files:
         return
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        list(ex.map(convert_one, files))
+    entry_re = re.compile(rb"(?m)^@[A-Za-z]+\s*\{")
+    bom = b"\xef\xbb\xbf"
+    close = b"</modsCollection>\n"
+
+    def convert_batch(batch):
+        texts = []
+        counts = []
+        for f in batch:
+            b = f.read_bytes()
+            texts.append(b)
+            counts.append(len(entry_re.findall(b)))
+        if sum(counts) == 0:
+            # no entries: match upstream by running per file
+            for f in batch:
+                b = f.read_bytes()
+                mods = subprocess.run([bib2xml, "-nt"], input=b, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, check=True).stdout
+                write_if_changed(f.with_suffix(".xml"), mods)
+                endf = subprocess.run([xml2end], input=mods, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, check=True).stdout
+                write_if_changed(f.with_suffix(".enw"), endf)
+            return 0
+        inp = b"\n".join(texts)
+        mods = subprocess.run([bib2xml, "-nt"], input=inp, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True).stdout
+        endf = subprocess.run([xml2end], input=mods, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, check=True).stdout
+        parts = re.split(rb"<mods ", mods)
+        header = parts[0].lstrip(bom)
+        entries = [b"<mods " + p for p in parts[1:]]
+        if entries and entries[-1].endswith(close):
+            entries[-1] = entries[-1][:-len(close)]
+        raw = endf
+        if raw.startswith(bom):
+            raw = raw[len(bom):]
+        records = raw.split(b"\n\n")
+        if records and records[-1] == b"":
+            records.pop()
+        total = sum(counts)
+        if len(entries) != total or len(records) != total:
+            raise RuntimeError(f"bibutils batch count mismatch: entries={len(entries)} records={len(records)} expected={total}")
+        idx = 0
+        for f, c in zip(batch, counts):
+            if c == 0:
+                continue
+            xml = bom + header + b"".join(entries[idx:idx + c]) + close
+            enw = bom + b"\n\n".join(records[idx:idx + c]) + b"\n\n"
+            write_if_changed(f.with_suffix(".xml"), xml)
+            write_if_changed(f.with_suffix(".enw"), enw)
+            idx += c
+        return total
+
+    # group volumes into batches by entry count to limit subprocess output size
+    batches = []
+    cur = []
+    cur_entries = 0
+    # estimate entries cheaply by file size? read once for grouping; batch converter reads again; ok
+    for f in files:
+        b = f.read_bytes()
+        c = len(entry_re.findall(b))
+        if cur and (cur_entries + c > 800 or len(cur) >= 64):
+            batches.append(cur)
+            cur = []
+            cur_entries = 0
+        cur.append(f)
+        cur_entries += c
+    if cur:
+        batches.append(cur)
+    workers = max_workers or min(6, os.cpu_count() or 1)
+    if len(batches) <= 1 or workers <= 1:
+        for batch in batches:
+            convert_batch(batch)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(convert_batch, batches))
+
 
 
 def _concise_volume_text(bibtex: str, url_prefix: str) -> str:
@@ -485,7 +576,7 @@ def _write_volume_cite_members(args):
     concise = _concise_volume_text(bibtex, config.url_prefix)
     (cache_dir / f"{vid}.concise").write_bytes((concise + "\n").encode("utf-8"))
     import gzip as _gzip
-    (cache_dir / f"{vid}.gz").write_bytes(_gzip.compress((bibtex + "\n").encode("utf-8"), compresslevel=9, mtime=0))
+    (cache_dir / f"{vid}.gz").write_bytes(_gzip.compress((bibtex + "\n").encode("utf-8"), compresslevel=3, mtime=0))
     return vid
 
 
@@ -501,76 +592,132 @@ def _write_collection_abs_member(args):
             chunks.append("\n")
     import gzip as _gzip
     (cache_dir / f"{cf.stem}.abs.gz").write_bytes(
-        _gzip.compress("".join(chunks).encode("utf-8"), compresslevel=9, mtime=0)
+        _gzip.compress("".join(chunks).encode("utf-8"), compresslevel=3, mtime=0)
     )
     return cf.stem
 
 
 def _create_shards_fast(cache_root: Path, max_shard_mb=49, prefix="anthology"):
     from acl_anthology import config
+    import hashlib, mmap
+    cite_dir = cache_root / "citation-cache"
+    cite_dir.mkdir(parents=True, exist_ok=True)
     bib_path = cache_root / "data-export" / f"{prefix}.bib"
     if not bib_path.exists():
         return
     max_bytes = int(max_shard_mb * 1024 * 1024)
-    raw = bib_path.read_bytes()
-    nl = raw.find(b"\n")
-    if nl < 0:
-        header_b = raw
-        rest = b""
-    else:
-        header_b = raw[:nl + 1]
-        rest = raw[nl + 1:]
-    pos = [m.start() for m in re.finditer(rb"@[A-Za-z]+", rest)]
-    pos.append(len(rest))
-    entries = []
-    for i in range(len(pos) - 1):
-        chunk = rest[pos[i]:pos[i + 1]].strip()
-        if chunk:
-            entries.append(chunk)
-    if entries:
-        shards = []
-        cur = []
-        header_len = len(header_b)
-        cur_size = header_len
-        for e in entries:
-            e_size = len(e) + 1
-            if cur and cur_size + e_size > max_bytes:
-                shards.append(cur)
-                cur = []
-                cur_size = header_len
-            cur.append(e)
-            cur_size += e_size
-        if cur:
-            shards.append(cur)
-        shard_filenames = [f"{prefix}-{i}.bib" for i in range(1, len(shards) + 1)]
-        shard_ranges = []
-        year_re = re.compile(rb'year = "(\d{4})"')
-        for se in shards:
-            top = bottom = None
-            for e in se:
-                m = year_re.search(e)
-                if m:
-                    top = int(m.group(1)); break
-            for e in reversed(se):
-                m = year_re.search(e)
-                if m:
-                    bottom = int(m.group(1)); break
-            shard_ranges.append(f"{bottom}-{top}" if top and bottom else "")
-        header_lines = [
-            "% This file is one of multiple shards of the consolidated anthology.bib file.",
-            "% The shards have been created to fit under size limits.",
-            "%",
-        ]
-        for fname, yr in zip(shard_filenames, shard_ranges):
-            header_lines.append(f"% - {config.url_prefix}/{fname} ({yr})")
-        shard_header = ("\n".join(header_lines) + "\n%\n").encode("utf-8")
-        orig = b"% Original file:\n" + header_b.strip() + b"\n\n"
-        for fname, se in zip(shard_filenames, shards):
-            out_path = bib_path.with_name(fname)
-            body = orig + b"\n".join(se) + b"\n"
-            data = shard_header + body
-            if not out_path.exists() or out_path.read_bytes() != data:
-                out_path.write_bytes(data)
+    hash_path = cite_dir / "shards.json"
+    old_hashes = {}
+    try:
+        old_hashes = json.loads(hash_path.read_text())
+    except Exception:
+        pass
+    new_hashes = {}
+    ws = b" \t\n\r\v\f"
+    with open(bib_path, "rb") as fh:
+        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        mv = memoryview(mm)
+        try:
+            nl = mm.find(b"\n")
+            if nl < 0:
+                header_b = mm[:]
+                rest_start = len(mm)
+            else:
+                header_b = mm[:nl + 1]
+                rest_start = nl + 1
+            starts = [m.start() for m in re.finditer(rb"@[A-Za-z]+", mm, rest_start)]
+            spans = []
+            for i, p0 in enumerate(starts):
+                p1 = starts[i + 1] if i + 1 < len(starts) else len(mm)
+                while p0 < p1 and mm[p0] in ws:
+                    p0 += 1
+                while p1 > p0 and mm[p1 - 1] in ws:
+                    p1 -= 1
+                if p1 > p0:
+                    spans.append((p0, p1))
+            if not spans:
+                return
+            header_len = len(header_b)
+            # group entries into shards
+            shards = []
+            cur_start = 0
+            cur_size = header_len
+            for idx, (a, b) in enumerate(spans):
+                e_size = (b - a) + 1
+                if idx > cur_start and cur_size + e_size > max_bytes:
+                    shards.append((cur_start, idx))
+                    cur_start = idx
+                    cur_size = header_len
+                cur_size += e_size
+            shards.append((cur_start, len(spans)))
+            shard_filenames = [f"{prefix}-{i}.bib" for i in range(1, len(shards) + 1)]
+            year_re = re.compile(rb'year = "(\d{4})"')
+            shard_ranges = []
+            for a_idx, b_idx in shards:
+                top = bottom = None
+                m1 = year_re.search(mm[spans[a_idx][0]:spans[a_idx][1]])
+                if m1:
+                    top = int(m1.group(1))
+                m2 = year_re.search(mm[spans[b_idx - 1][0]:spans[b_idx - 1][1]])
+                if m2:
+                    bottom = int(m2.group(1))
+                shard_ranges.append(f"{bottom}-{top}" if top and bottom else "")
+            header_lines = [
+                "% This file is one of multiple shards of the consolidated anthology.bib file.",
+                "% The shards have been created to fit under size limits.",
+                "%",
+            ]
+            for fname, yr in zip(shard_filenames, shard_ranges):
+                header_lines.append(f"% - {config.url_prefix}/{fname} ({yr})")
+            shard_header = ("\n".join(header_lines) + "\n%\n").encode("utf-8")
+            orig = b"% Original file:\n" + bytes(header_b).strip() + b"\n\n"
+            for fname, (a_idx, b_idx) in zip(shard_filenames, shards):
+                h = hashlib.sha256()
+                h.update(shard_header); h.update(orig)
+                for i in range(a_idx, b_idx):
+                    a, b = spans[i]
+                    h.update(mv[a:b]); h.update(b"\n")
+                digest = h.hexdigest()
+                new_hashes[fname] = digest
+                if old_hashes.get(fname) == digest and (bib_path.with_name(fname)).exists():
+                    continue
+                out_path = bib_path.with_name(fname)
+                tmp = out_path.with_name("." + fname + ".tmp")
+                with open(tmp, "wb") as out:
+                    out.write(shard_header); out.write(orig)
+                    for i in range(a_idx, b_idx):
+                        a, b = spans[i]
+                        out.write(mv[a:b]); out.write(b"\n")
+                os.replace(tmp, out_path)
+            # remove stale sharder files from prior shard counts
+            for fname in old_hashes:
+                if fname not in new_hashes:
+                    pth = bib_path.with_name(fname)
+                    if pth.exists():
+                        pth.unlink()
+            write_text_if_changed(hash_path, compact_json(new_hashes))
+        finally:
+            mv.release()
+            mm.close()
+
+
+
+def _copy_file_to_fd(path: Path, out_fd):
+    try:
+        with open(path, "rb") as sf:
+            size = os.fstat(sf.fileno()).st_size
+            sent = 0
+            while sent < size:
+                n = os.sendfile(out_fd, sf.fileno(), sent, size - sent)
+                if n <= 0:
+                    break
+                sent += n
+            if sent == size:
+                return
+    except Exception:
+        pass
+    with open(path, "rb") as sf:
+        shutil.copyfileobj(sf, os.fdopen(os.dup(out_fd), "wb"))
 
 
 def generate_globals(cache_root: Path, ceb, changed_volumes=None, changed_collections=None, full=False, timings=None):
@@ -638,44 +785,331 @@ def generate_globals(cache_root: Path, ceb, changed_volumes=None, changed_collec
             if cf_.exists():
                 _write_collection_abs_member((str(cf_), str(coll_cache)))
     log_timing(timings, "citation_members_s", t)
-    t = now()
     today = date.today().isoformat()
-    t_raw = now()
-    raw_path = de / "anthology.bib"
-    header_raw = (
-        f"% {config.url_prefix}/{raw_path.name} generated on {today}\n\n"
-        f"@string{{acl = {{Association for Computational Linguistics}}}}\n"
-        f"@string{{anth = {{{config.url_prefix}/}}}}\n\n"
-    ).encode("utf-8")
-    with open(raw_path, "wb") as out:
-        out.write(header_raw)
-        for vf in vol_files:
-            mp_ = vol_cache / f"{vf.stem}.concise"
-            out.write(mp_.read_bytes())
-    log_timing(timings, "cite_raw_s", t_raw)
-    t_gz = now()
-    # gzip consolidated bib
-    header_gz = gzip.compress(
-        f"% {config.url_prefix}/anthology.bib.gz generated on {today}\n\n".encode("utf-8"),
-        compresslevel=9, mtime=0,
-    )
-    with open(de / "anthology.bib.gz", "wb") as out:
-        out.write(header_gz)
-        for vf in vol_files:
-            out.write((vol_cache / f"{vf.stem}.gz").read_bytes())
-    log_timing(timings, "cite_gz_s", t_gz)
-    t_abs = now()
-    with open(de / "anthology+abstracts.bib.gz", "wb") as out:
-        for cf_ in coll_files:
-            pth = coll_cache / f"{cf_.stem}.abs.gz"
-            if pth.exists():
-                out.write(pth.read_bytes())
-    log_timing(timings, "cite_abs_s", t_abs)
-    t_sh = now()
-    # shards from the freshly assembled consolidated file
-    _create_shards_fast(cache_root, ceb.MAX_SHARD_MB, prefix="anthology")
-    log_timing(timings, "cite_shards_s", t_sh)
+    need_vol_bundles = bool(full or changed_volumes)
+    need_abs_bundle = bool(full or changed_volumes or changed_collections)
+    if need_vol_bundles:
+        t = now()
+        raw_path = de / "anthology.bib"
+        header_raw = (
+            f"% {config.url_prefix}/{raw_path.name} generated on {today}\n\n"
+            f"@string{{acl = {{Association for Computational Linguistics}}}}\n"
+            f"@string{{anth = {{{config.url_prefix}/}}}}\n\n"
+        ).encode("utf-8")
+        with open(raw_path, "wb") as out:
+            out.write(header_raw)
+            out.flush()
+            for vf in vol_files:
+                _copy_file_to_fd(vol_cache / f"{vf.stem}.concise", out.fileno())
+        log_timing(timings, "cite_raw_s", t)
+        t = now()
+        header_gz = gzip.compress(
+            f"% {config.url_prefix}/anthology.bib.gz generated on {today}\n\n".encode("utf-8"),
+            compresslevel=9, mtime=0,
+        )
+        with open(de / "anthology.bib.gz", "wb") as out:
+            out.write(header_gz)
+            out.flush()
+            for vf in vol_files:
+                _copy_file_to_fd(vol_cache / f"{vf.stem}.gz", out.fileno())
+        log_timing(timings, "cite_gz_s", t)
+        t = now()
+        _create_shards_fast(cache_root, ceb.MAX_SHARD_MB, prefix="anthology")
+        log_timing(timings, "cite_shards_s", t)
+    if need_abs_bundle:
+        t = now()
+        with open(de / "anthology+abstracts.bib.gz", "wb") as out:
+            for cf_ in coll_files:
+                pth = coll_cache / f"{cf_.stem}.abs.gz"
+                if pth.exists():
+                    _copy_file_to_fd(pth, out.fileno())
+        log_timing(timings, "cite_abs_s", t)
     log_timing(timings, "citation_assemble_s", t)
+
+
+_FULL_ANTH = None
+_FULL_CHD = None
+_FULL_CACHE = None
+_FULL_EXTRA_ALIASES = None
+_FULL_PEOPLE_PARTS = None
+
+
+def _export_collection_parallel(cid):
+    anth = _FULL_ANTH
+    chd = _FULL_CHD
+    cache_root = Path(_FULL_CACHE)
+    coll = anth.collections[cid]
+    collection_papers = {}
+    volume_bibtex = {}
+    volume_part = {}
+    state_papers = []
+    state_volumes = []
+    for ord_idx, volume in enumerate(coll.volumes()):
+        volume_bibtex[volume.full_id] = []
+        volume_data = {
+            "booktitle": volume.title.as_text(),
+            "parent_volume_id": volume.full_id,
+            "year": volume.year,
+            "venue": volume.venue_ids,
+        }
+        for key in ("address", "publisher", "isbn", "month"):
+            if (value := getattr(volume, key)) is not None:
+                volume_data[key] = value
+        if events := volume.get_events():
+            volume_data["events"] = sorted(event.id for event in events if event.is_explicit)
+        for paper in volume.papers():
+            data = volume_data.copy()
+            try:
+                data.update(chd.paper_to_dict(paper))
+            except ValueError:
+                continue
+            collection_papers[paper.full_id] = data
+            if "bibtex" in data:
+                volume_bibtex[volume.full_id].append(paper.to_bibtex(with_abstract=False))
+            linked_editors = []
+            for ns in getattr(paper, "_editors", ()):
+                try:
+                    linked_editors.append(anth.people._resolve_namespec(ns, allow_creation=True).id)
+                except Exception:
+                    pass
+            state_papers.append([
+                paper.full_id, cid, data.get("title") or paper.full_id, data.get("year") or "",
+                data.get("booktitle") or "", data.get("url") or "", data.get("parent_volume_id") or "",
+                data.get("venue") or [], paper_author_ids(data), paper_editor_ids(data),
+                paper_authors_short(data), data.get("ingest_date"),
+                1 if paper.is_frontmatter else 0, linked_editors,
+            ])
+        vdict = chd.volume_to_dict(volume)
+        volume_part[volume.full_id] = vdict
+        state_volumes.append([
+            volume.full_id, cid, ord_idx, volume.year,
+            volume.ingest_date.isoformat(),
+            list(volume.venue_ids), list(volume.sig_ids),
+            sorted(e.id for e in volume.get_events()),
+            vdict,
+        ])
+    out_papers = cache_root / "data/papers" / f"{cid}.json"
+    out_papers.write_bytes(chd.ENCODER.encode(collection_papers))
+    for vid, bibtex in volume_bibtex.items():
+        (cache_root / "data-export/volumes" / f"{vid}.bib").write_text(
+            "\n".join(bibtex) + "\n", encoding="utf-8")
+    (cache_root / "data/.state-parts" / f"{cid}.json").write_text(
+        compact_json({"papers": state_papers, "volumes": state_volumes}), encoding="utf-8")
+    return cid
+
+
+def _export_people_chunk(task):
+    anth = _FULL_ANTH
+    chd = _FULL_CHD
+    cache_root = Path(_FULL_CACHE)
+    extra_aliases = _FULL_EXTRA_ALIASES or {}
+    part_no, pids = task
+    from collections import Counter
+    from datetime import date
+    lines = []
+    for person_id in pids:
+        person = anth.people[person_id]
+        cname = person.canonical_name
+        papers = sorted(
+            person.papers(),
+            key=lambda paper: (paper.year, paper.full_id),
+            reverse=True,
+        )
+        data = {
+            "first": cname.first,
+            "last": cname.last,
+            "full": cname.as_full(),
+            "slug": person_id,
+            "papers": [paper.full_id for paper in papers],
+            "coauthors": sorted(
+                anth.people.find_coauthors_counter(person, include_volumes=False).most_common(),
+                key=lambda item: (
+                    -item[1],
+                    anth.people[item[0]].canonical_name.last,
+                    anth.people[item[0]].canonical_name.as_last_first(),
+                    anth.people[item[0]].id,
+                ),
+            ),
+            "venues": sorted(
+                Counter(venue for paper in papers for venue in paper.venue_ids).most_common(),
+                key=lambda item: (-item[1], item[0]),
+            ),
+        }
+        latest_ingest_date = chd.latest_owned_ingest_date(papers, [])
+        if latest_ingest_date == chd.UNKNOWN_INGEST_DATE:
+            latest_ingest_date = date(2018, 1, 1)
+        data["latest_ingest_date"] = latest_ingest_date.isoformat()
+        debut_years = [int(paper.year) for paper in papers if paper.year.isdigit()]
+        if debut_years:
+            data["first_year"] = min(debut_years)
+        if len(person.names) > 1:
+            data["variant_entries"] = []
+            diff_script_variants = []
+            for n in person.names[1:]:
+                data["variant_entries"].append({"first": n.first, "last": n.last, "full": n.as_full()})
+                if n.script is not None:
+                    diff_script_variants.append(n.as_full())
+            if diff_script_variants and chd.is_verified_person_id(person_id):
+                data["full"] = f"{data['full']} ({', '.join(diff_script_variants)})"
+        name_variants = sorted({variant.as_full() for namespec in person.namespecs() for variant in namespec.variants})
+        if name_variants:
+            data["name_variants"] = name_variants
+        if person.comment is not None:
+            data["comment"] = person.comment
+        if person.orcid is not None:
+            data["orcid"] = person.orcid
+        similar = person.similar()
+        data["similar_verified"] = sorted(p.id for p in similar if p.is_explicit)
+        data["similar_unverified"] = sorted(p.id for p in similar if not p.is_explicit)
+        if person_id in extra_aliases:
+            data["aliases"] = sorted(extra_aliases[person_id])
+        lines.append(json.dumps(person_id, ensure_ascii=False) + ":" + compact_json(data))
+    part_path = cache_root / "data/.people-parts" / f"part-{part_no:04d}.json"
+    part_path.write_text(",\n".join(lines), encoding="utf-8")
+    return part_no
+
+
+def _export_people_parallel(anth, chd, cache_root: Path):
+    import concurrent.futures, multiprocessing as mp
+    global _FULL_ANTH, _FULL_CHD, _FULL_CACHE, _FULL_EXTRA_ALIASES, _FULL_PEOPLE_PARTS
+    parts_dir = cache_root / "data/.people-parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    all_pids = [pid for pid, _ in anth.people.items()]
+    existing_stripped = {pid.replace("/unverified", "") for pid in all_pids}
+    extra_aliases = collections.defaultdict(list)
+    for slug in set(anth.people.slugs_to_verified_ids.keys()) - existing_stripped:
+        ids = anth.people.slugs_to_verified_ids[slug]
+        if len(ids) > 1:
+            target_id = sorted(ids, key=lambda pid: (len(list(anth.people[pid].anthology_items())), pid))[-1]
+        else:
+            target_id = list(ids)[0]
+        extra_aliases[target_id].append(slug)
+    _FULL_ANTH = anth
+    _FULL_CHD = chd
+    _FULL_CACHE = str(cache_root)
+    _FULL_EXTRA_ALIASES = {k: sorted(v) for k, v in extra_aliases.items()}
+    workers = min(6, os.cpu_count() or 1)
+    chunks = max(workers * 4, 1)
+    size = max(1, (len(all_pids) + chunks - 1) // chunks)
+    tasks = [(i, all_pids[i * size:(i + 1) * size]) for i in range(chunks) if all_pids[i * size:(i + 1) * size]]
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as ex:
+        list(ex.map(_export_people_chunk, tasks))
+    out_path = cache_root / "data/people.json"
+    with open(out_path, "wb") as out:
+        out.write(b"{")
+        first = True
+        for i in range(chunks):
+            part = parts_dir / f"part-{i:04d}.json"
+            if not part.exists():
+                continue
+            data = part.read_bytes()
+            if not data:
+                part.unlink()
+                continue
+            if not first:
+                out.write(b",\n")
+            out.write(data)
+            first = False
+            part.unlink()
+    try:
+        parts_dir.rmdir()
+    except OSError:
+        pass
+    with open(out_path, "ab") as out:
+        out.write(b"}")
+
+
+def generate_people_search_indexes(cache_root: Path, db_path: Path, chd):
+    import shutil as _shutil
+    from collections import Counter as _Counter
+    conn = sqlite3.connect(str(db_path))
+    buckets = {b: [] for b in chd.AUTHOR_INDEX_BUCKETS}
+    orcids = {}
+    verified_count = 0
+    orcid_count = 0
+    hist = _Counter()
+    hist_v = _Counter()
+    rows = conn.execute("SELECT pid,record FROM people")
+    for pid, rec_json in rows:
+        rec = json.loads(rec_json)
+        # stats
+        is_ver = "/unverified" not in pid
+        if is_ver:
+            verified_count += 1
+        if rec.get("orcid"):
+            orcid_count += 1
+            orc = rec["orcid"]
+            orcids.setdefault(orc[-1], {})[orc] = pid
+        fy = rec.get("first_year")
+        if fy is not None:
+            hist[int(fy)] += 1
+            if is_ver:
+                hist_v[int(fy)] += 1
+        # search row
+        alternate_names = [v["full"] for v in rec.get("variant_entries", [])]
+        name_variants = rec.get("name_variants", [])
+        comment = rec.get("comment", "")
+        orcid = rec.get("orcid", "")
+        row = [rec.get("full", pid), chd.encode_author_id(pid, rec.get("full", pid)),
+               len(rec.get("papers", [])), orcid, alternate_names, comment, name_variants]
+        canonical_name = " ".join(x for x in (rec.get("first"), rec.get("last")) if x)
+        if canonical_name and canonical_name != rec.get("full"):
+            row.append(canonical_name)
+        chd.trim_trailing_empty(row)
+        searchable = " ".join([rec.get("full", ""), canonical_name, *alternate_names, *name_variants, orcid])
+        for b in chd.collect_search_bucket_keys(searchable):
+            buckets[b].append((pid, row))
+    conn.close()
+    index_dir = cache_root / "static/people/index"
+    if index_dir.exists():
+        _shutil.rmtree(index_dir)
+    index_dir.mkdir(parents=True)
+    for bucket, entries in buckets.items():
+        entries.sort(key=lambda item: (item[1][0].casefold(), item[0]))
+        (index_dir / f"{bucket}.json").write_bytes(chd.ENCODER.encode([row for _, row in entries]))
+    orcid_dir = cache_root / "static/people/orcid"
+    if orcid_dir.exists():
+        _shutil.rmtree(orcid_dir)
+    orcid_dir.mkdir(parents=True)
+    for shard, mapping in orcids.items():
+        (orcid_dir / f"{shard}.json").write_bytes(chd.ENCODER.encode(mapping))
+    total_people = conn_total = None
+    # author count via SQLite after close? reopen quick
+    conn = sqlite3.connect(str(db_path))
+    total = conn.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+    conn.close()
+    if hist:
+        lo, hi = min(hist), max(hist)
+        histo = [{"year": y, "count": hist.get(y, 0), "verified_count": hist_v.get(y, 0)} for y in range(lo, hi + 1)]
+    else:
+        histo = []
+    stats = {
+        "author_count": total,
+        "verified_author_count": verified_count,
+        "unverified_author_count": total - verified_count,
+        "orcid_author_count": orcid_count,
+        "first_paper_year_hist": histo,
+    }
+    (cache_root / "data/people_stats.json").write_bytes(chd.ENCODER.encode(stats))
+
+
+def _export_papers_volumes_parallel(anth, chd, cache_root: Path):
+    import concurrent.futures
+    global _FULL_ANTH, _FULL_CHD, _FULL_CACHE
+    (cache_root / "data/papers").mkdir(parents=True, exist_ok=True)
+    (cache_root / "data/.state-parts").mkdir(parents=True, exist_ok=True)
+    (cache_root / "data-export/volumes").mkdir(parents=True, exist_ok=True)
+    _FULL_ANTH = anth
+    _FULL_CHD = chd
+    _FULL_CACHE = str(cache_root)
+    cids = list(anth.collections.keys())
+    workers = min(6, os.cpu_count() or 1)
+    import multiprocessing as mp
+    with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as ex:
+        for _ in ex.map(_export_collection_parallel, cids, chunksize=1):
+            pass
+    # volumes.json is assembled by build_state from compact state parts; keep only order
+    (cache_root / "data/collection-order.json").write_text(compact_json(cids))
 
 
 def full_sync(upstream: Path, cache_root: Path, db_path: Path, timings=None):
@@ -695,11 +1129,19 @@ def full_sync(upstream: Path, cache_root: Path, db_path: Path, timings=None):
     anth = Anthology(datadir=str(upstream / "data"), suppress_warnings=False, verbose=False).load_all()
     log_timing(timings, "load_anthology_s", t0)
     t1 = now()
-    chd.export_anthology(anth, str(cache_root), clean=True, dryrun=False)
+    _export_papers_volumes_parallel(anth, chd, cache_root)
+    chd.export_homepage_stats(anth, str(cache_root), dryrun=False)
+    chd.export_venues(anth, str(cache_root), dryrun=False)
+    chd.export_events(anth, str(cache_root), dryrun=False)
+    chd.export_sigs(anth, str(cache_root), dryrun=False)
+    _export_people_parallel(anth, chd, cache_root)
+    chd.export_author_metrics(anth, str(cache_root), dryrun=False)
     log_timing(timings, "export_data_s", t1)
     t2 = now()
     shutil.copyfile(upstream / "data/json/people.json", cache_root / "source-people.json")
+    build_resolver_cache(upstream, cache_root)
     build_state(anth, upstream, cache_root, db_path, timings)
+    generate_people_search_indexes(cache_root, db_path, chd)
     # Normalize SIG volume lists deterministically (upstream uses set iteration order).
     conn = open_db(db_path)
     recompute_sigs(conn, cache_root)
@@ -707,6 +1149,9 @@ def full_sync(upstream: Path, cache_root: Path, db_path: Path, timings=None):
     log_timing(timings, "state_total_s", t2)
     t3 = now()
     generate_globals(cache_root, ceb, full=True, timings=timings)
+    dirty_path = cache_root / "citation-bundles-dirty.json"
+    if dirty_path.exists():
+        dirty_path.unlink()
     log_timing(timings, "citation_globals_s", t3)
     t4 = now()
     batch_convert_volumes(cache_root)
@@ -771,9 +1216,10 @@ def date_from_iso(s):
     return date.fromisoformat(s)
 
 
-def recompute_venues(conn, cache_root, chd, explicit_colocated, timings=None):
+def recompute_venues(conn, cache_root, chd, explicit_colocated, timings=None, vols=None):
     old = json.loads((cache_root / "data/venues.json").read_text())
-    vols = load_volume_rows(conn)
+    if vols is None:
+        vols = load_volume_rows(conn)
     for v in vols.values():
         v["local_id"] = v["vid"][len(v["collection"]) + 1:] if v["collection"] and v["vid"].startswith(v["collection"] + "-") else v["vid"]
     new = {}
@@ -807,10 +1253,11 @@ def recompute_venues(conn, cache_root, chd, explicit_colocated, timings=None):
     return changed
 
 
-def recompute_events(conn, cache_root, chd, venues_data, explicit_updates, timings=None, affected_event_ids=None):
+def recompute_events(conn, cache_root, chd, venues_data, explicit_updates, timings=None, affected_event_ids=None, vols=None):
     events_path = cache_root / "data/events.json"
     old = json.loads(events_path.read_text())
-    vols = load_volume_rows(conn)
+    if vols is None:
+        vols = load_volume_rows(conn)
     for v in vols.values():
         v["local_id"] = v["vid"][len(v["collection"]) + 1:] if v["collection"] and v["vid"].startswith(v["collection"] + "-") else v["vid"]
     by_event = collections.defaultdict(list)
@@ -927,10 +1374,11 @@ def recompute_events(conn, cache_root, chd, venues_data, explicit_updates, timin
     return changed
 
 
-def recompute_sigs(conn, cache_root, timings=None):
+def recompute_sigs(conn, cache_root, timings=None, vols=None):
     sigs_path = cache_root / "data/sigs.json"
     old = json.loads(sigs_path.read_text())
-    vols = load_volume_rows(conn)
+    if vols is None:
+        vols = load_volume_rows(conn)
     by_sig = collections.defaultdict(list)
     for v in vols.values():
         for sid in v["sig_ids"]:
@@ -1088,7 +1536,7 @@ def _name_text(d):
     return d.get("full") or (f"{d.get('first', '')} {d.get('last', '')}".strip())
 
 
-def rebuild_person_record(conn, pid, old_rec, partial_person=None, extra_names=None, explicit_entry=None, sort_keys=None):
+def rebuild_person_record(conn, pid, old_rec, partial_person=None, extra_names=None, explicit_entry=None):
     rec = dict(old_rec) if old_rec else {}
     if old_rec is None:
         rec = {"slug": pid}
@@ -1102,16 +1550,15 @@ def rebuild_person_record(conn, pid, old_rec, partial_person=None, extra_names=N
     paper_ids = [r[0] for r in rows]
     rec["papers"] = paper_ids
     coauthors = []
-    for co_pid, cnt in conn.execute(
-        "SELECT pp2.pid, SUM(pp2.n) FROM paper_people pp1 JOIN paper_people pp2 ON pp2.paper_id=pp1.paper_id "
+    for co_pid, cnt, last, first in conn.execute(
+        "SELECT pp2.pid, SUM(pp2.n), COALESCE(pe.last,''), COALESCE(pe.first,'') "
+        "FROM paper_people pp1 JOIN paper_people pp2 ON pp2.paper_id=pp1.paper_id "
+        "LEFT JOIN people pe ON pe.pid=pp2.pid "
         "WHERE pp1.pid=? AND pp2.pid!=? GROUP BY pp2.pid",
         (pid, pid),
     ):
-        if sort_keys and co_pid in sort_keys:
-            last, first, _full = sort_keys[co_pid]
-        else:
-            last, first = co_pid, ""
-        coauthors.append((co_pid, int(cnt), last or "", f"{last}, {first}" if first else (last or "")))
+        last = last or co_pid
+        coauthors.append((co_pid, int(cnt), last, f"{last}, {first}" if first else last))
     coauthors.sort(key=lambda item: (-item[1], item[2], item[3], item[0]))
     rec["coauthors"] = [[item[0], item[1]] for item in coauthors]
     vc = collections.Counter()
@@ -1229,19 +1676,7 @@ def _extract_explicit_event(ev):
     return out
 
 
-def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=None):
-    from acl_anthology import Anthology, config
-    from acl_anthology.collections.volume import Volume
-    from acl_anthology.people.index import PersonIndex
-    from acl_anthology.utils.ids import build_id
-    from omegaconf import OmegaConf
-    sys.path.insert(0, str(upstream / "bin"))
-    import create_hugo_data as chd
-    import create_extra_bib as ceb
-    try:
-        OmegaConf.resolve(config)
-    except Exception:
-        pass
+def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=None, citation_bundles=True):
     t0 = now()
     tphase = t0
     def mark(name):
@@ -1257,7 +1692,30 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     added_xml = [k[4:-4] for k in changed_paths if k.startswith("xml/") and k.endswith(".xml") and k in new_fps and k not in old_fps]
     removed_xml = [k[4:-4] for k in changed_paths if k.startswith("xml/") and k.endswith(".xml") and k in old_fps and k not in new_fps]
     changed_json = [k[5:] for k in changed_paths if k.startswith("json/")]
+    dirty_path = cache_root / "citation-bundles-dirty.json"
+    pending_dirty = {"volumes": set(), "collections": set()}
+    try:
+        dd = json.loads(dirty_path.read_text())
+        pending_dirty["volumes"] = set(dd.get("volumes", []))
+        pending_dirty["collections"] = set(dd.get("collections", []))
+    except Exception:
+        pass
     if not changed_paths:
+        if pending_dirty["volumes"] or pending_dirty["collections"]:
+            if citation_bundles:
+                sys.path.insert(0, str(upstream / "bin"))
+                import create_extra_bib as _ceb
+                generate_globals(cache_root, _ceb, changed_volumes=pending_dirty["volumes"],
+                                 changed_collections=pending_dirty["collections"], timings=timings)
+                dirty_path.unlink(missing_ok=True)
+                conn.close()
+                return {"mode": "incremental", "changes": {"papers": [], "added_papers": [],
+                        "removed_papers": [], "removed_people": [], "people": [],
+                        "volumes": [], "venues": [], "events": [], "sigs": [],
+                        "citations": sorted(pending_dirty["volumes"]),
+                        "collections": sorted(pending_dirty["collections"]),
+                        "homepage": False, "structure_changed": False,
+                        "citation_bundles_dirty": False}}
         if timings is not None:
             timings["mode"] = "noop"
         conn.close()
@@ -1268,15 +1726,30 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
         res = full_sync(upstream, cache_root, db_path, timings)
         res["fallback_from_incremental"] = True
         return res
+    from acl_anthology import Anthology, config
+    from acl_anthology.collections.volume import Volume
+    from acl_anthology.people.index import PersonIndex
+    from acl_anthology.utils.ids import build_id
+    from omegaconf import OmegaConf
+    sys.path.insert(0, str(upstream / "bin"))
+    import create_hugo_data as chd
+    import create_extra_bib as ceb
+    try:
+        OmegaConf.resolve(config)
+    except Exception:
+        pass
     timings = timings if timings is not None else None
     # Save old source copy before updates
     source_people_copy = cache_root / "source-people.json"
     source_venues_copy = cache_root / "source-venues.json"
     source_sigs_copy = cache_root / "source-sigs.json"
     people_source_changed = "people.json" in changed_json
+    changed_explicit_pids = []
     if people_source_changed:
         old_people_source = json.loads(source_people_copy.read_text()) if source_people_copy.exists() else {}
         new_people_source = json.loads((upstream / "data/json/people.json").read_text())
+        changed_explicit_pids = [pid for pid in set(old_people_source) | set(new_people_source)
+                                 if old_people_source.get(pid) != new_people_source.get(pid)]
     else:
         old_people_source = {}
         new_people_source = {}
@@ -1284,7 +1757,7 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     old_people_records = {}
     new_people_records = {}
     real_changed_people = {}
-    sort_keys = {r[0]: (r[1] or "", r[2] or "", r[3] or "") for r in conn.execute("SELECT pid,last,first,full FROM people")}
+    removed_people = set()
     # Load cache JSON roots
     papers_dir = cache_root / "data/papers"
     volumes_all = json.loads((cache_root / "data/volumes.json").read_text())
@@ -1345,27 +1818,50 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     anth.sigs.no_item_ids = True
     anth.venues.load()
     anth.sigs.load()
-    from acl_anthology.people.name import Name
     from acl_anthology.constants import NO_PERSON_ID
-    people_source_map = json.loads((upstream / "data/json/people.json").read_text())
-    slug_to_verified = collections.defaultdict(set)
-    explicit_orcids = {}
-    explicit_ids = set()
-    disable_name_matching = set()
-    for _pid, _entry in people_source_map.items():
-        explicit_ids.add(_pid)
-        if _entry.get("orcid"):
-            explicit_orcids[_pid] = _entry["orcid"]
-        if _entry.get("disable_name_matching"):
-            disable_name_matching.add(_pid)
-        for _nd in _entry.get("names", []):
-            try:
-                _nm = Name.from_dict(_nd)
-                _slug = _nm.slugify()
-            except Exception:
+    rc_path = cache_root / "resolver-cache.json"
+    if not rc_path.exists():
+        rc = build_resolver_cache(upstream, cache_root, new_people_source if people_source_changed else None)
+    elif people_source_changed:
+        from acl_anthology.people.name import Name
+        rc = json.loads(rc_path.read_text())
+        slug_map = {k: set(v) for k, v in rc.get("slug_to_verified", {}).items()}
+        orcids = rc.setdefault("explicit_orcids", {})
+        explicit_list = set(rc.setdefault("explicit_ids", []))
+        disable = set(rc.setdefault("disable", []))
+        for pid in changed_explicit_pids:
+            old_e = old_people_source.get(pid, {})
+            new_e = new_people_source.get(pid)
+            if old_e:
+                for nd in old_e.get("names", []):
+                    try: slug = Name.from_dict(nd).slugify()
+                    except Exception: continue
+                    sset = slug_map.get(slug)
+                    if sset and pid in sset:
+                        sset.discard(pid)
+                        if not sset: slug_map.pop(slug, None)
+            if new_e is None:
+                explicit_list.discard(pid); orcids.pop(pid, None); disable.discard(pid)
                 continue
-            if "/unverified" not in _pid:
-                slug_to_verified[_slug].add(_pid)
+            explicit_list.add(pid)
+            if new_e.get("orcid"): orcids[pid] = new_e["orcid"]
+            else: orcids.pop(pid, None)
+            if new_e.get("disable_name_matching"): disable.add(pid)
+            else: disable.discard(pid)
+            if "/unverified" not in pid:
+                for nd in new_e.get("names", []):
+                    try: slug = Name.from_dict(nd).slugify()
+                    except Exception: continue
+                    slug_map.setdefault(slug, set()).add(pid)
+        rc = {"slug_to_verified": {k: sorted(v) for k, v in slug_map.items()},
+              "explicit_orcids": orcids, "explicit_ids": sorted(explicit_list), "disable": sorted(disable)}
+        write_text_if_changed(rc_path, compact_json(rc))
+    else:
+        rc = json.loads(rc_path.read_text())
+    slug_to_verified = {k: set(v) for k, v in rc["slug_to_verified"].items()}
+    explicit_orcids = rc["explicit_orcids"]
+    explicit_ids = set(rc["explicit_ids"])
+    disable_name_matching = set(rc["disable"])
     class _FastPerson:
         __slots__ = ("id", "orcid")
         def __init__(self, pid, orcid=None):
@@ -1522,7 +2018,7 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
             # update volumes json and DB
             for old_vid in old_coll_vids - set(new_volumes):
                 old_volumes_json.pop(old_vid, None)
-                # remove old citation artifacts
+                changed_volume_bibtex.add(old_vid)
                 for ext in (".bib", ".xml", ".enw"):
                     p = cache_root / "data-export/volumes" / f"{old_vid}{ext}"
                     if p.exists():
@@ -1535,18 +2031,10 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
                 # volume record change detection
                 if old_v != vdict:
                     changed_volume_ids.add(vid)
-                # did paper content affecting this volume citation change?
-                old_vid_papers = set((old_vrecs.get(vid) or {}).get("papers", []))
-                new_vid_papers = set(vdict.get("papers", []))
-                if old_vid_papers != new_vid_papers or any(p in changed_paper_ids for p in new_vid_papers):
+                # write volume bib using the exact no-abstract BibTeX generated from XML
+                bib_text = vol_bib
+                if write_text_if_changed(cache_root / "data-export/volumes" / f"{vid}.bib", bib_text):
                     changed_volume_bibtex.add(vid)
-                # write volume bib from new papers (ordered by volume paper list)
-                bibs = []
-                for pid in vdict.get("papers", []):
-                    pp = new_papers.get(pid)
-                    if pp and pp.get("bibtex"):
-                        bibs.append(pp["bibtex"])
-                write_text_if_changed(cache_root / "data-export/volumes" / f"{vid}.bib", "\n".join(bibs) + "\n")
                 # db volume row
                 coll_obj = anth.collections[cid]
                 vol_obj = coll_obj[vdict.get("_vol_local_id", "")] if False else None
@@ -1618,10 +2106,9 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     mark("incremental_collections_s")
     # people.json authoritative changes
     if people_source_changed:
-        for pid in set(old_people_source) | set(new_people_source):
-            if old_people_source.get(pid) != new_people_source.get(pid):
-                row = conn.execute("SELECT record FROM people WHERE pid=?", (pid,)).fetchone()
-                old_people_records.setdefault(pid, json.loads(row[0]) if row else None)
+        for pid in changed_explicit_pids:
+            row = conn.execute("SELECT record FROM people WHERE pid=?", (pid,)).fetchone()
+            old_people_records.setdefault(pid, json.loads(row[0]) if row else None)
     # Rebuild affected person records
     for pid in list(old_people_records):
         old_rec = old_people_records[pid]
@@ -1631,10 +2118,17 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
             partial_person=partial_people.get(pid),
             extra_names=new_person_names.get(pid),
             explicit_entry=explicit_entry,
-            sort_keys=sort_keys,
         )
         old_people_records[pid] = old_rec
+        if old_rec is not None and not new_rec.get("papers") and pid not in explicit_ids:
+            removed_people.add(pid)
+            continue
         new_people_records[pid] = new_rec
+    # Remove orphaned unverified people that no longer have any papers/items.
+    for pid in removed_people:
+        conn.execute("DELETE FROM people WHERE pid=?", (pid,))
+        real_changed_people[pid] = (old_people_records.get(pid), None)
+        structure_changed = True
     # Apply person updates (only records that actually changed)
     for pid, rec in new_people_records.items():
         if old_people_records.get(pid) == rec:
@@ -1644,7 +2138,6 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
             "INSERT OR REPLACE INTO people(pid,first,last,full,orcid,record) VALUES(?,?,?,?,?,?)",
             (pid, rec.get("first", ""), rec.get("last", ""), rec.get("full", pid), rec.get("orcid"), compact_json(rec)),
         )
-        sort_keys[pid] = (rec.get("last", "") or "", rec.get("first", "") or "", rec.get("full", "") or "")
     mark("incremental_people_s")
     # Recompute derived JSON
     write_text_if_changed(cache_root / "data/volumes.json", compact_json(old_volumes_json))
@@ -1653,11 +2146,12 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     old_event_keys = set(json.loads((cache_root / "data/events.json").read_text()))
     old_sig_keys = set(json.loads((cache_root / "data/sigs.json").read_text()))
     explicit_colocated = {r[0] for r in conn.execute("SELECT vid FROM explicit_colocated")}
-    changed_venues = recompute_venues(conn, cache_root, chd, explicit_colocated)
+    vol_rows_shared = load_volume_rows(conn)
+    changed_venues = recompute_venues(conn, cache_root, chd, explicit_colocated, vols=vol_rows_shared)
     venues_data2 = json.loads((cache_root / "data/venues.json").read_text())
     changed_events = recompute_events(conn, cache_root, chd, venues_data2, partial_events,
-                                      affected_event_ids=affected_event_ids)
-    changed_sigs = recompute_sigs(conn, cache_root)
+                                      affected_event_ids=affected_event_ids, vols=vol_rows_shared)
+    changed_sigs = recompute_sigs(conn, cache_root, vols=vol_rows_shared)
     new_event_keys = set(json.loads((cache_root / "data/events.json").read_text()))
     new_sig_keys = set(json.loads((cache_root / "data/sigs.json").read_text()))
     if old_event_keys != new_event_keys or old_sig_keys != new_sig_keys:
@@ -1687,9 +2181,20 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
     if changed_volume_bibtex:
         batch_convert_volumes(cache_root, changed_volume_bibtex)
     mark("incremental_citation_convert_s")
-    if changed_volume_bibtex or changed_xml:
-        generate_globals(cache_root, ceb, changed_volumes=changed_volume_bibtex,
-                         changed_collections=changed_xml, timings=timings)
+    pending_dirty["volumes"].update(changed_volume_bibtex)
+    pending_dirty["collections"].update(changed_xml)
+    bundles_dirty = False
+    if pending_dirty["volumes"] or pending_dirty["collections"]:
+        if citation_bundles:
+            generate_globals(cache_root, ceb, changed_volumes=pending_dirty["volumes"],
+                             changed_collections=pending_dirty["collections"], timings=timings)
+            dirty_path.unlink(missing_ok=True)
+        else:
+            bundles_dirty = True
+            write_text_if_changed(dirty_path, compact_json({
+                "volumes": sorted(pending_dirty["volumes"]),
+                "collections": sorted(pending_dirty["collections"]),
+            }))
     mark("incremental_globals_s")
     # update sources and source snapshots
     if people_source_changed:
@@ -1711,6 +2216,7 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
         "added_papers": sorted(added_paper_ids),
         "removed_papers": sorted(removed_paper_ids),
         "people": sorted(real_changed_people),
+        "removed_people": sorted(removed_people),
         "volumes": sorted(changed_volume_ids),
         "venues": changed_venues,
         "events": changed_events,
@@ -1719,6 +2225,7 @@ def incremental_sync(upstream: Path, cache_root: Path, db_path: Path, timings=No
         "collections": changed_xml,
         "homepage": True,
         "structure_changed": structure_changed,
+        "citation_bundles_dirty": bundles_dirty,
     }
     write_text_if_changed(cache_root / "last-changes.json", compact_json(changes))
     if timings is not None:

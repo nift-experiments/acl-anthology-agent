@@ -1,6 +1,6 @@
 # Parity contract
 
-- Route parity: all 300,278 upstream HTML routes must be represented (tracked Nift pages + generated alias/static/informational pages). Exact URL shapes preserved.
+- Route parity: all 300,278 upstream HTML routes must be represented (tracked Nift pages + generated alias/static/informational pages). Exact URL shapes preserved; round three emits flat tracked pages and relies on directory-to-flat rewrite at nginx/CDN, while alias/static routes remain HTML shells. Final route verification found 0 missing routes, 0 missing author IDs and 3,773 aliases for both migrations.
 - Content parity (semantic): titles, authors/editors, venues, volumes, years, abstracts, links, PDFs/DOIs, citation metadata, canonical URLs, BibTeX/citation blocks, person publications/coauthors/venues, volume/venue/event/SIG relationships and author aliases derive from authoritative upstream data via pinned conversion helpers.
 - Citation parity (semantic): per-volume `.bib`, `.xml`, `.enw` are generated from authoritative records; consolidated BibTeX and abstracts bundles preserve upstream ordering/format and valid gzip concatenation; decompressed content verified byte-equal against upstream `create_extra_bib.py` output on the full corpus.
 - Search parity (semantic): author search buckets, ORCID shards, people stats, venue index generated directly from authoritative pipeline (no Hugo static copy).
